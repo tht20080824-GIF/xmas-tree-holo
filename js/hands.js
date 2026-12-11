@@ -69,19 +69,25 @@ async function idbPut(key, value) {
 }
 
 export class HandTracker {
-  constructor({ video, onHand, onStatus = () => {}, onFps = () => {}, onCameraReady = () => {} }) {
+  constructor({ video, onHand, onStatus = () => {}, onFps = () => {}, onCameraReady = () => {}, mobile = false }) {
     this.video = video;
     this.onHand = onHand;
     this.onStatus = onStatus;
     this.onFps = onFps;
     this.onCameraReady = onCameraReady;
+    this.mobile = mobile;
 
     this.landmarker = null;
     this.stream = null;
     this.running = false;
+    this._loopToken = 0;       // 防止重复启动多条检测循环
     this._lastVideoTime = -1;
     this._lastFpsAt = 0;
-    this._fpsTarget = 30;      // 摄像头/识别的目标帧率，有手时 60、没手时 30
+    // 识别帧率上限：MediaPipe 跑在主线程，60fps 会把渲染帧打碎；
+    // Rig 本身 60fps 指数平滑，手机 20fps / 桌面 30fps 手感无损且不抢渲染预算。
+    this._activeFps = mobile ? 20 : 30;
+    this._idleFps = mobile ? 12 : 15;
+    this._fpsTarget = this._idleFps;
     this._lastDetectAt = 0;
     this._frames = 0;
   }
@@ -219,13 +225,14 @@ export class HandTracker {
 
     // —— 顺序很重要：先开摄像头（快），再在后台加载模型（慢，7.8MB）——
     // 以前是先下模型再开摄像头，网络慢的时候整页会卡在「正在启动…」好几分钟。
+    // MediaPipe 内部会缩到 224×224：手机用 320×240、桌面用 480×360，
+    // 识别精度不变，但每帧视频纹理上传开销直接降到 1/4。
     this.onStatus('requesting-camera');
     this.stream = await navigator.mediaDevices.getUserMedia({
       video: {
-        width: 640,
-        height: 480,
-        // 默认 30fps（省电、降温）；检测到手之后 setHandActive(true) 会升到 60
-        frameRate: { ideal: 30, max: 60 },
+        width: { ideal: this.mobile ? 320 : 480 },
+        height: { ideal: this.mobile ? 240 : 360 },
+        frameRate: { ideal: this.mobile ? 24 : 30, max: 30 },
         facingMode: 'user',
       },
       audio: false,
@@ -235,7 +242,8 @@ export class HandTracker {
     await this.video.play();
 
     this.running = true;
-    this._tick();                    // 先跑起来（模型没好时 _tick 什么也不做）
+    const token = ++this._loopToken;
+    this._tick(token);               // 只起一条检测循环（模型加载好后自动开始推理）
     this.onCameraReady();            // 摄像头就绪：主场景可以先开，模型慢慢加载
     this.onStatus('camera-ready');
 
@@ -262,8 +270,6 @@ export class HandTracker {
       this.landmarker = null;
       this.onStatus('model-failed');
     }
-    this.running = true;
-    this._tick();
   }
 
   /**
@@ -295,31 +301,23 @@ export class HandTracker {
     }
   }
 
-  /** 有手 → 60fps；手离开 2 秒 → 退回 30fps（摄像头和识别一起降，直接降温） */
-  async setHandActive(active) {
-    const target = active ? 60 : 30;
-    if (this._fpsTarget === target) return;
-    this._fpsTarget = target;
-    const track = this.stream?.getVideoTracks?.()[0];
-    if (!track) return;
-    try {
-      await track.applyConstraints({ frameRate: { ideal: target, max: target } });
-    } catch (err) {
-      // 有些摄像头不支持动态改帧率，忽略即可
-    }
+  /** 有手 → activeFps（手机 20 / 桌面 30）；手离开 2 秒 → idleFps（手机 12 / 桌面 15） */
+  setHandActive(active) {
+    // 只改软件节流间隔，不再调 track.applyConstraints() —— 线上改摄像头帧率在 iOS/macOS 会引发画面顿挫
+    this._fpsTarget = active ? this._activeFps : this._idleFps;
   }
 
-  _tick = () => {
-    if (!this.running) return;
+  _tick = (token) => {
+    if (!this.running || token !== this._loopToken) return;
 
     // 页面在后台就不做识别
     if (document.hidden) {
-      this._scheduleNext();
+      this._scheduleNext(token);
       return;
     }
 
     if (!this.landmarker) {   // 模型还在后台加载
-      this._scheduleNext();
+      this._scheduleNext(token);
       return;
     }
 
@@ -347,17 +345,18 @@ export class HandTracker {
       }
     }
 
-    this._scheduleNext();
+    this._scheduleNext(token);
   };
 
-  _scheduleNext() {
+  _scheduleNext(token) {
     const v = this.video;
-    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick());
-    else requestAnimationFrame(() => this._tick());
+    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick(token));
+    else requestAnimationFrame(() => this._tick(token));
   }
 
   stop() {
     this.running = false;
+    this._loopToken++;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.landmarker?.close?.();

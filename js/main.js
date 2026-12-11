@@ -15,23 +15,25 @@ import { HandTracker } from './hands.js';
 import { attachPointerControls } from './touch.js';
 import { GyroControl } from './gyro.js';
 import { IntroSequence } from './intro.js';
+import { FramePacer, QualityGovernor } from './perf.js';
 
-// --- 手机/小屏：降粒子、降像素比，先把帧率稳住 ---
+// --- 手机/小屏：降粒子、降像素比、低分辨率 Bloom，先把 60fps 稳住 ---
 const isTouchDevice = window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window;
 const isSmallScreen = Math.min(window.innerWidth, window.innerHeight) < 720;
+const isMobile = isTouchDevice || isSmallScreen;
 
-if (isTouchDevice || isSmallScreen) {
-  CONFIG.particles.count = 1000;        // 1600 → 1000
-  CONFIG.quality.snowCount = 420;
-  CONFIG.quality.maxPixelRatio = 1.6;   // 文档 §7：移动端上限 1.6（3x DPR 会掉到 20fps）
+if (isMobile) {
+  CONFIG.particles.count = 800;         // 1600 → 800（配合八面体，PBR 三角形少 80%）
+  CONFIG.quality.snowCount = 260;
+  CONFIG.quality.maxPixelRatio = 1.25;  // 1.6² → 1.25²，像素填充率再降 39%
   CONFIG.photos.defaultCount = 5;
-  CONFIG.ribbon.count = 5000;   // 光带也要降，否则手机掉帧
-  CONFIG.ornaments.gifts = 4;
+  CONFIG.ribbon.count = 3500;           // 390px 窄屏 3500 颗依然顺滑连续
+  CONFIG.ornaments.gifts = 3;
   CONFIG.ornaments.bows = 2;
-  CONFIG.ornaments.density = 0.6;   // 装饰粒子密度减半，手机才稳
-  CONFIG.intro.count = 9000;
+  CONFIG.ornaments.density = 0.45;
+  CONFIG.intro.count = 6000;
   CONFIG.intro.bloom = CONFIG.intro.mobileBloom;
-  CONFIG.vortex.count = 1400;   // 收尾漩涡也要降
+  CONFIG.vortex.count = 1000;
 }
 
 // ---------------------------------------------------------------- 全局错误兜底
@@ -105,7 +107,7 @@ const intentRec = new GestureIntent(CONFIG.intent);
 
 let tree = null;
 try {
-  tree = new HoloTree(els.app);
+  tree = new HoloTree(els.app, CONFIG, { mobile: isMobile });
 } catch (err) {
   console.error(err);
   els.loaderText.textContent = '这台设备的浏览器不支持 WebGL，换个浏览器或开硬件加速再试';
@@ -358,11 +360,11 @@ function onHand(landmarks) {
     handSeenAt = performance.now();
     lastHandTrackAt = handSeenAt;
     tracker.setHandActive(true);
-    drawSkeleton(landmarks);
+    if (!els.camPanel.classList.contains('hidden')) drawSkeleton(landmarks);
   } else {
     latestHand = null;
-    ctx.clearRect(0, 0, CW, CH); // 手离开后别把上一帧的骨架留在画面上
-    // 手离开 2 秒就把摄像头/识别降回 30fps，别一直烤着
+    if (!els.camPanel.classList.contains('hidden')) ctx.clearRect(0, 0, CW, CH);
+    // 手离开 2 秒就把识别降回待机帧率，省电降温
     if (lastHandTrackAt && performance.now() - lastHandTrackAt > 2000) {
       lastHandTrackAt = 0;
       tracker.setHandActive(false);
@@ -393,6 +395,7 @@ const tracker = new HandTracker({
   onStatus: statusText,
   onCameraReady: () => { cameraSettled = true; removeGate(); },
   onFps: (v) => { fps = v; },
+  mobile: isMobile,
 });
 
 // ------------------------------------------------------------------ 触摸 / 鼠标兜底
@@ -451,6 +454,9 @@ canvasEl.addEventListener('wheel', (e) => {
 // ------------------------------------------------------------------ 键盘
 
 window.addEventListener('keydown', (e) => {
+  // 在 HUD「文字」「生肖」输入框里打字时不要触发全局快捷键
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
   const key = e.key.toLowerCase();
   if (key === 'h') document.body.classList.toggle('ui-hidden');
   if (key === 'd') setDebug(!debugOn);
@@ -570,7 +576,6 @@ let intentFlash = '';
 let intentFlashUntil = 0;
 
 
-let lastTime = performance.now();
 let firstFrame = true;
 let lastDebugAt = 0;
 
@@ -673,107 +678,51 @@ function feedMorphGesture(out, now) {
 
 
 // ---------------------------------------------------------------- 帧率控制
-// ---------------------------------------------------------------- 帧率控制
-// 目标：稳定在 50~61fps。
-// 上限：高刷屏（≥100Hz）隔帧渲染，落到 60；90/144Hz 不跳帧，免得掉到 50 以下。
-// 下限：帧率低于 50 时逐级降像素比（0.7x 下限），恢复了再慢慢加回来。
-const BASE_PR = Math.min(window.devicePixelRatio || 1, isTouchDevice ? 1.6 : 2);
-let rafGap = 16.7;        // 估测的屏幕刷新间隔
-let lastRafAt = 0;
-let renderFps = 60;
-let costFps = 60;
+// 目标：桌面与手机均稳在 60fps，消除 60Hz 拍频丢帧与高刷屏抖动。
+// 60Hz 屏直通原生 VSync；≥90Hz 屏由 FramePacer 带容差稳锁 60fps；
+// QualityGovernor 同时监控真实 FPS + 渲染提交耗时，GPU 或 CPU 慢都能及时降画质保流畅。
+const BASE_PR = Math.min(window.devicePixelRatio || 1, CONFIG.quality.maxPixelRatio);
+const pacer = new FramePacer({ targetFps: 60 });
+const governor = new QualityGovernor({
+  basePr: BASE_PR,
+  minPr: isMobile ? 0.65 : 0.75,
+  mobile: isMobile,
+  checkIntervalSec: 1.0,
+});
 let renderCost = 0;
-let perfElapsed = 0;
-let perfFrames = 0;
 let lastFpsHudAt = 0;
+let lastPickAt = 0;
+let lastHudGestureAt = 0;
+let lastGestureText = '';
+let lastModeText = '';
+let lastFpsText = '';
+let wasHidden = false;
 
-// 60fps 上限的节拍器。
-//
-// 旧写法 `now - lastTime >= 1000/61 - 1` 是「跑到才放行」，会跟着屏幕刷新
-// 周期抖动：60Hz 屏上 rAF 间隔在 16.6~16.9 之间飘，判定阈值卡在 15.4ms，
-// 于是有的帧放行、有的帧被吞，实测就是 40~50 之间来回跳。
-//
-// 改成累加式 deadline：每放行一帧就把 deadline 往后推一个周期，
-// 抖动被吸收进 deadline 里，输出节拍稳定；落后太多（>2 帧）时重置，
-// 避免长时间掉帧后疯狂补帧。
-const FRAME_INTERVAL = 1000 / 60;
-let nextFrameAt = 0;
-
-function shouldRenderFrame(now) {
-  if (lastRafAt) rafGap += ((now - lastRafAt) - rafGap) * 0.1;
-  lastRafAt = now;
-
-  if (!nextFrameAt) { nextFrameAt = now; return true; }
-  if (now < nextFrameAt) return false;
-
-  // 正常推进一个周期；落后超过 2 个周期说明卡了，直接对齐当前时刻
-  nextFrameAt += FRAME_INTERVAL;
-  if (now - nextFrameAt > FRAME_INTERVAL * 2) nextFrameAt = now + FRAME_INTERVAL;
-  return true;
+function setTextIfChanged(el, prev, next) {
+  if (next !== prev) el.textContent = next;
+  return next;
 }
 
-// 自适应分辨率：渲染慢了就降像素比，快了再慢慢加回来。
-// 为什么只动像素比：粒子数、bloom、光照、配色全都不变，
-// 降的只是内部渲染分辨率——肉眼上主要感知是边缘略软，玩法零影响。
-let adaptivePR = null;      // 当前生效的像素比
-let prCeil = 1;             // 上限（等于初始 BASE_PR）
-let prFloor = 0.75;         // 下限，再低就明显糊了
-let slowRounds = 0;
-let fastRounds = 0;
-
-function adoptAdaptiveResolution(dt) {
-  if (intro || !tree) return;
-  perfElapsed += dt;
-  perfFrames++;
-  if (perfElapsed < 1.2) return;
-  perfElapsed = 0;
-  perfFrames = 0;
-
-  // 用平均渲染耗时判断，比帧率更准（帧率还受屏幕和浏览器节流影响）
-  const cost = renderCost;
-  if (!cost) return;
-  if (adaptivePR == null) { adaptivePR = tree.renderer.getPixelRatio(); prCeil = adaptivePR; }
-
-  if (cost > 16) {
-    slowRounds++; fastRounds = 0;
-    if (slowRounds >= 2 && adaptivePR > prFloor) {
-      adaptivePR = Math.max(prFloor, adaptivePR - 0.15);
-      tree.setPixelRatio(adaptivePR);
-      slowRounds = 0;
-    }
-  } else if (cost < 11) {
-    fastRounds++; slowRounds = 0;
-    if (fastRounds >= 4 && adaptivePR < prCeil) {
-      adaptivePR = Math.min(prCeil, adaptivePR + 0.1);
-      tree.setPixelRatio(adaptivePR);
-      fastRounds = 0;
-    }
-  } else {
-    slowRounds = 0; fastRounds = 0;
-  }
-}
-
-function governFrameRate(dt, realGap) {
-  // 显示用真实间隔，动画用理想间隔：这样 HUD 不会因为你改了节拍器而说谎
-  renderFps += (1 / Math.max(realGap || dt, 1e-3) - renderFps) * 0.08;
-  // 渲染耗时也用同样的窗口统计，用来判断"是渲染慢还是屏幕慢"
-  if (renderCost > 0) costFps += (1000 / renderCost - costFps) * 0.08;
-  if (intro) return;
-  adoptAdaptiveResolution(dt);
+function formatFpsHud() {
+  const pct = Math.round((governor.pr / BASE_PR) * 100);
+  const bloomTag = governor.bloomEnabled ? '' : ' · 省电';
+  return `${pacer.fps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${pct}%${bloomTag}`;
 }
 
 function frame(now) {
   requestAnimationFrame(frame);
-  if (document.hidden) { lastTime = now; return; }   // 后台不渲染，回来也不跳帧
-  if (!shouldRenderFrame(now)) return;
+  if (document.hidden) {
+    wasHidden = true;
+    return;   // 后台不渲染，回来重置节拍器不跳帧
+  }
+  if (wasHidden) {
+    wasHidden = false;
+    pacer.reset(now);
+  }
 
-  // dt 用「节拍器理想间隔」而不是真实 now-lastTime：
-  // 真实间隔会带着 ±2ms 抖动，直接喂给动画会让运动看起来一顿一顿。
-  // 掉帧时（真实间隔 > 1.5 周期）才用真实值，让动画自然补上。
-  const realGap = (now - lastTime) / 1000;
-  const dt = Math.min(realGap > FRAME_INTERVAL * 1.5 / 1000 ? realGap : FRAME_INTERVAL / 1000, 0.05);
-  lastTime = now;
-  governFrameRate(dt, realGap);
+  const pace = pacer.tick(now);
+  if (!pace.render) return;
+  const dt = pace.dt;
 
   if (now - handSeenAt > 400) latestHand = null; // 手离开画面一段时间就当作没手
 
@@ -809,12 +758,18 @@ function frame(now) {
   if (tree.restoring) {
     rig.update(dt, null);
     tree.update(dt, rig);
-    els.gesture.textContent = '🔄 恢复中';
-    els.mode.textContent = '散开 → 聚合（完成前不响应手势）';
+    renderCost = tree.lastRenderCost || 0;
+    const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
+    if (govRes) {
+      tree.setPixelRatio(govRes.pr);
+      tree.setBloomEnabled(govRes.bloomEnabled);
+    }
+    lastGestureText = setTextIfChanged(els.gesture, lastGestureText, '🔄 恢复中');
+    lastModeText = setTextIfChanged(els.mode, lastModeText, '散开 → 聚合（完成前不响应手势）');
     els.handDot.classList.remove('on');
     if (now - lastFpsHudAt > 500) {
       lastFpsHudAt = now;
-      els.fps.textContent = `${renderFps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${Math.round((adaptivePR ?? BASE_PR) / BASE_PR * 100)}%`;
+      lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
     }
     return;
   }
@@ -853,10 +808,13 @@ function frame(now) {
   }
   frame._wasPinched = out.pinched;
 
-  // 手悬停在相框上时放大一点，作为"可点击"的反馈
+  // 手悬停在相框上时放大一点（限频 20Hz，避免每帧 60 次射线检测）
   if (out.hand && !tree.focusedPhoto) {
-    tree.setHovered(tree.pickAt(out.hand.x, out.hand.y));
-  } else if (!out.hand) {
+    if (now - lastPickAt >= 50) {
+      lastPickAt = now;
+      tree.setHovered(tree.pickAt(out.hand.x, out.hand.y));
+    }
+  } else if (!out.hand && tree.hovered) {
     tree.setHovered(null);
   }
 
@@ -864,55 +822,70 @@ function frame(now) {
   tree.update(dt, rig);
   renderCost = tree.lastRenderCost || 0;
 
-  // 画面上的手部指示点
+  const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
+  if (govRes) {
+    tree.setPixelRatio(govRes.pr);
+    tree.setBloomEnabled(govRes.bloomEnabled);
+  }
+
+  // 画面上的手部指示点（translate3d 走 GPU 合成层）
   if (out.hand) {
     els.handDot.classList.add('on');
     const x = out.hand.x * window.innerWidth;
     const y = out.hand.y * window.innerHeight;
-    els.handDot.style.transform = `translate(${x}px, ${y}px)`;
+    els.handDot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
   } else {
     els.handDot.classList.remove('on');
   }
 
-  // HUD
-  // 手势栏：0~4 根手指直接显示数字，5 根显示张开 —— 手机上能一眼看出识别对不对
+  // HUD：只在文本变化或 150ms 采样点写 DOM，避免 60Hz 触发整个面板重排重绘
   const shownCount = out.hand ? fingerCountOf(out) : -1;
-  // 诊断附注：四根手指的伸直判定 + 张开度，出问题时截一张图就能定位
-  const diag = out.hand
-    ? ` · [${out.hand.extended.map((e) => (e ? 1 : 0)).join('')}] · 张 ${out.openness.toFixed(2)}`
-    : '';
-  let gestureText;
-  if (shownCount === 5) gestureText = '🖐 张开';
-  else if (shownCount >= 1 && shownCount <= 4) gestureText = `${'☝️✌️🤟🖖'[shownCount - 1]} ${shownCount} 指`;
-  else gestureText = GESTURE_LABEL[out.gesture] ?? out.gesture;
-  gestureText += diag;
+  if (now - lastHudGestureAt >= 150 || now < intentFlashUntil || !out.hand) {
+    lastHudGestureAt = now;
+    const diag = out.hand
+      ? ` · [${out.hand.extended.map((e) => (e ? 1 : 0)).join('')}] · 张 ${out.openness.toFixed(2)}`
+      : '';
+    let gestureText;
+    if (shownCount === 5) gestureText = '🖐 张开';
+    else if (shownCount >= 1 && shownCount <= 4) gestureText = `${'☝️✌️🤟🖖'[shownCount - 1]} ${shownCount} 指`;
+    else gestureText = GESTURE_LABEL[out.gesture] ?? out.gesture;
+    gestureText += diag;
 
-  // 按住「1」= 爱心、「2」= 生肖：显示进度，用户知道还要停多久
-  const hold = morphRouter.holdProgress(shownCount, now);
-  if (hold > 0.05) {
-    const tag = shownCount === 1 ? '❤️' : '🐭';
-    gestureText += ` · ${tag} ${Math.round(hold * 100)}%`;
+    // 按住「1」= 爱心、「2」= 生肖：显示进度，用户知道还要停多久
+    const hold = morphRouter.holdProgress(shownCount, now);
+    if (hold > 0.05) {
+      const tag = shownCount === 1 ? '❤️' : '🐭';
+      gestureText += ` · ${tag} ${Math.round(hold * 100)}%`;
+    }
+
+    lastGestureText = setTextIfChanged(
+      els.gesture,
+      lastGestureText,
+      now < intentFlashUntil ? intentFlash : gestureText,
+    );
   }
 
-  els.gesture.textContent = now < intentFlashUntil ? intentFlash : gestureText;
   const dirText = rig.spinDir > 0 ? '▶ 右转' : rig.spinDir < 0 ? '◀ 左转' : '自然自转';
   const seqStep = morphRouter.seq.step;
   let seqHint = '';
   if (seqStep > 0) {
     seqHint = ` · 👣 ${seqStep}/4`;
-    // 卡住超过 1.2 秒就把「它现在要几根手指」直接写出来，不用猜
     const need = morphRouter.expectedCount();
     if (need && shownCount !== need && now - (seqStallAt || 0) > 1200) {
       seqHint += ` · 需要 ${need} 指`;
     }
   }
-  els.mode.textContent = `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`;
+  lastModeText = setTextIfChanged(
+    els.mode,
+    lastModeText,
+    `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`,
+  );
   if (now - lastFpsHudAt > 500) {
     lastFpsHudAt = now;
-    els.fps.textContent = `${renderFps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${Math.round((adaptivePR ?? BASE_PR) / BASE_PR * 100)}%`;
+    lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
   }
 
-  if (debugOn && now - lastDebugAt > 100) {
+  if (debugOn && now - lastDebugAt > 150) {
     lastDebugAt = now;
     els.debug.innerHTML = [
       `构建 ${
@@ -920,7 +893,7 @@ function frame(now) {
           ? new Date(window.__HOLO_BUILD__).toLocaleString('zh-CN', { hour12: false })
           : 'dev'
       }`,
-      `画面 ${renderFps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${Math.round((adaptivePR ?? BASE_PR) / BASE_PR * 100)}%`,
+      `画面 ${formatFpsHud()}`,
       `手势识别 ${fps} fps`,
       `张开度 ${out.openness.toFixed(2)}  (张开>${CONFIG.gesture.openOn} / 握拳<${CONFIG.gesture.fistOn})`,
       `捏合比 ${out.pinchRatio.toFixed(2)}  (捏合<${CONFIG.gesture.pinchOn})`,
@@ -1075,4 +1048,4 @@ if (isTouchDevice) {
 }
 
 // 方便调试
-window.__holo = { tree, rig, recognizer, tracker };
+window.__holo = { tree, rig, recognizer, tracker, pacer, governor };

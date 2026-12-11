@@ -433,7 +433,11 @@ export class IntroSequence {
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     const b = this.cfg.bloom;
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(width, height), b.strength, b.radius, b.threshold);
+    // 开场同样走降采样 Bloom（桌面 0.5x / 手机 0.35x），把移动端 GPU 填充开销砍掉 75%~88%
+    this._bloomScale = this.count < 8000 ? 0.35 : 0.5;
+    const bw = Math.max(1, Math.round(width * this._bloomScale));
+    const bh = Math.max(1, Math.round(height * this._bloomScale));
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(bw, bh), b.strength, b.radius, b.threshold);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
   }
@@ -791,6 +795,10 @@ export class IntroSequence {
     this._refit();
     const { width, height } = this.renderer.getSize(new THREE.Vector2());
     this.composer.setSize(width, height);
+    if (this.bloom) {
+      const s = this._bloomScale || 0.5;
+      this.bloom.setSize(Math.max(1, Math.round(width * s)), Math.max(1, Math.round(height * s)));
+    }
   }
 
   dispose() {
