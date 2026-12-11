@@ -158,8 +158,10 @@ if (CONFIG.intro.enabled) {
 
 function startIntro() {
   if (!intro || introStarted) return;
-  // 开场这十几秒用来预热手势模型，用户点「启用摄像头」时就是本地缓存了
-  try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
+  // 只有未跳过摄像头时才在开场期间预热手势模型
+  if (!cameraSkipped) {
+    try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
+  }
   closeCaptionModal();
   introStarted = true;
   introHoldStart = 0;
@@ -372,10 +374,15 @@ function onHand(landmarks) {
   }
 }
 
+let currentStatusCode = '';
+let lastProgressPct = -1;
+
 function statusText(code) {
+  currentStatusCode = code;
   const map = {
-    'loading-model': '加载手势模型…（首次约 16MB，之后走本地缓存）',
-    'loading-model-cdn': '本地模型缺失，改用 CDN…',
+    'loading-model': '加载手势模型 0% · 可先滑屏玩',
+    'init-engine': '初始化手势引擎…',
+    'loading-model-cdn': '切换加速源加载模型…',
     'requesting-camera': '等待摄像头授权…',
     'camera-ready': '摄像头就绪 · 正在加载手势模型…',
     ready: '手势就绪 · 手放进画面里',
@@ -393,6 +400,11 @@ const tracker = new HandTracker({
   video: els.video,
   onHand,
   onStatus: statusText,
+  onProgress: (pct) => {
+    if (currentStatusCode !== 'loading-model' || pct === lastProgressPct) return;
+    lastProgressPct = pct;
+    els.status.textContent = `加载手势模型 ${pct}% · 可先滑屏玩`;
+  },
   onCameraReady: () => { cameraSettled = true; removeGate(); },
   onFps: (v) => { fps = v; },
   mobile: isMobile,
@@ -1031,11 +1043,18 @@ function removeGate() {
   setTimeout(() => gate.remove(), 400);
 }
 
+let cameraSkipped = false;
+
 gate.addEventListener('click', (e) => {
   const action = e.target?.dataset?.action;
-  if (action === 'start') startCamera();
+  if (action === 'start') {
+    cameraSkipped = false;
+    startCamera();
+  }
   if (action === 'skip') {
-    cameraSettled = true;   // 用户明确不启用摄像头 → 开场不必再等
+    cameraSkipped = true;
+    cameraSettled = true;   // 用户明确不启用摄像头 → 立刻停掉后台模型预热，省流量省内存
+    tracker.cancelWarmup();
     removeGate();
   }
 });
@@ -1043,6 +1062,10 @@ gate.addEventListener('click', (e) => {
 // 手机上必须先有一次点击（iOS 的硬性要求）；桌面直接尝试
 if (isTouchDevice) {
   setGateState('idle');
+  // 用户看引导卡片的 2~4 秒就提前在后台单飞拉模型；如果点跳过会立刻 abort
+  setTimeout(() => {
+    if (!cameraSkipped && !cameraStarting) tracker.warmup();
+  }, 500);
 } else {
   startCamera();
 }

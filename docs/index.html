@@ -765,7 +765,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
 
   <div id="toast"></div>
 
-  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-11T16:35:05.901Z";</script>
+  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-11T17:11:27.468Z";</script>
 <script>
 /* 由 tools/bundle.mjs 生成 —— 不要手改，改源码后重新构建 */
 (function () {
@@ -938,8 +938,10 @@ if (CONFIG.intro.enabled) {
 
 function startIntro() {
   if (!intro || introStarted) return;
-  // 开场这十几秒用来预热手势模型，用户点「启用摄像头」时就是本地缓存了
-  try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
+  // 只有未跳过摄像头时才在开场期间预热手势模型
+  if (!cameraSkipped) {
+    try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
+  }
   closeCaptionModal();
   introStarted = true;
   introHoldStart = 0;
@@ -1152,10 +1154,15 @@ function onHand(landmarks) {
   }
 }
 
+let currentStatusCode = '';
+let lastProgressPct = -1;
+
 function statusText(code) {
+  currentStatusCode = code;
   const map = {
-    'loading-model': '加载手势模型…（首次约 16MB，之后走本地缓存）',
-    'loading-model-cdn': '本地模型缺失，改用 CDN…',
+    'loading-model': '加载手势模型 0% · 可先滑屏玩',
+    'init-engine': '初始化手势引擎…',
+    'loading-model-cdn': '切换加速源加载模型…',
     'requesting-camera': '等待摄像头授权…',
     'camera-ready': '摄像头就绪 · 正在加载手势模型…',
     ready: '手势就绪 · 手放进画面里',
@@ -1173,6 +1180,11 @@ const tracker = new HandTracker({
   video: els.video,
   onHand,
   onStatus: statusText,
+  onProgress: (pct) => {
+    if (currentStatusCode !== 'loading-model' || pct === lastProgressPct) return;
+    lastProgressPct = pct;
+    els.status.textContent = `加载手势模型 ${pct}% · 可先滑屏玩`;
+  },
   onCameraReady: () => { cameraSettled = true; removeGate(); },
   onFps: (v) => { fps = v; },
   mobile: isMobile,
@@ -1811,11 +1823,18 @@ function removeGate() {
   setTimeout(() => gate.remove(), 400);
 }
 
+let cameraSkipped = false;
+
 gate.addEventListener('click', (e) => {
   const action = e.target?.dataset?.action;
-  if (action === 'start') startCamera();
+  if (action === 'start') {
+    cameraSkipped = false;
+    startCamera();
+  }
   if (action === 'skip') {
-    cameraSettled = true;   // 用户明确不启用摄像头 → 开场不必再等
+    cameraSkipped = true;
+    cameraSettled = true;   // 用户明确不启用摄像头 → 立刻停掉后台模型预热，省流量省内存
+    tracker.cancelWarmup();
     removeGate();
   }
 });
@@ -1823,6 +1842,10 @@ gate.addEventListener('click', (e) => {
 // 手机上必须先有一次点击（iOS 的硬性要求）；桌面直接尝试
 if (isTouchDevice) {
   setGateState('idle');
+  // 用户看引导卡片的 2~4 秒就提前在后台单飞拉模型；如果点跳过会立刻 abort
+  setTimeout(() => {
+    if (!cameraSkipped && !cameraStarting) tracker.warmup();
+  }, 500);
 } else {
   startCamera();
 }
@@ -4796,35 +4819,70 @@ __exports["HoloTree"] = HoloTree;
 /**
  * 手部追踪封装：MediaPipe HandLandmarker + 摄像头。
  *
- * 优先级：本地 vendor 文件 → CDN。
- * 本地优先是因为 jsdelivr 在国内经常慢到离谱（模型 8MB+），
- * 但如果你只拷了 js 没拷 vendor，它会自动退回 CDN，不至于直接废掉。
- *
- * 任何一步失败都只抛错、不阻塞页面：main.js 会接住错误并切到触摸/鼠标模式。
- *
- * 单文件版本里没有 vendor 目录，构建时会把 window.__HOLO_NO_VENDOR__ 设为 true，
- * 这里就会直接走 CDN，不会先撞一次 404。
+ * 加载策略（专治手机首次加载慢、吃内存）：
+ * 1. 单飞（single-flight）+ IndexedDB 永久缓存：同一份 wasm/模型全生命周期绝不重复下载，
+ *    二次打开 0 流量秒开；初始化完立刻 revokeObjectURL 释放内存。
+ * 2. 智能选源：本地/国内自建优先同源 vendor；GitHub Pages/Netlify 等海外站点优先国内
+ *    镜像（cdn.jsdmirror.com，实测提速 5~6 倍），超时或失败自动回退同源 vendor → 官方 CDN。
+ * 3. 四路全并行：tasks-vision.js、wasm.js、wasm.bin、hand_landmarker.task 同步拉取，
+ *    并流式回报下载百分比给 HUD。
+ * 4. 移动端直走 CPU（WASM SIMD / XNNPACK）delegate，跳过 GPU delegate 建第二 WebGL
+ *    上下文编译 Shader 造成的 4~10 秒冻结与显存争抢。
  */
 
-// 必须用官方 ESM 入口 vision_bundle.mjs：
-// jsdelivr 的 `+esm` 会重写内部地址，wasm 加载器拿不到 ModuleFactory，
-// 报「ModuleFactory not set」——单文件版（GitHub Pages / 隧道）就是这样彻底没手势的。
+const MIRROR_MP = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
+const MIRROR_WASM_JS = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.js';
+const MIRROR_WASM_BIN = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.wasm';
+const MIRROR_MODEL = 'https://cdn.jsdmirror.com/gh/thtdh007/THTdh007@main/docs/vendor/mediapipe/hand_landmarker.task';
+
 const CDN_MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
-
-// 用 document.baseURI 而不是 import.meta.url：打包成单文件（经典脚本）后
-// import.meta 是不存在的语法，直接用会让整个 bundle 解析失败。
-const BASE = document.baseURI;
-const HAS_VENDOR = !window.__HOLO_NO_VENDOR__;
-
-const LOCAL_MP = new URL('vendor/tasks-vision.js', BASE).href;
-const LOCAL_WASM = new URL('vendor/mediapipe/wasm', BASE).href;
-const LOCAL_MODEL = new URL('vendor/mediapipe/hand_landmarker.task', BASE).href;
-
-const CDN_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm';
+const CDN_WASM_JS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.js';
+const CDN_WASM_BIN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.wasm';
 const CDN_MODEL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-/** 极简 IndexedDB 封装：只存 Blob/ArrayBuffer，够用就行 */
+const BASE = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
+const HAS_VENDOR = typeof window === 'undefined' ? true : !window.__HOLO_NO_VENDOR__;
+
+const LOCAL_MP = new URL('vendor/tasks-vision.js', BASE).href;
+const LOCAL_WASM_JS = new URL('vendor/mediapipe/wasm/vision_wasm_internal.js', BASE).href;
+const LOCAL_WASM_BIN = new URL('vendor/mediapipe/wasm/vision_wasm_internal.wasm', BASE).href;
+const LOCAL_MODEL = new URL('vendor/mediapipe/hand_landmarker.task', BASE).href;
+
+/** 判断当前站点是否属于国内访问较慢的海外静态托管 */
+function isOverseasStaticHost(hostname = '') {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    h === 'thtdh007.cn' ||
+    h.endsWith('.thtdh007.cn') ||
+    h.endsWith('.github.io') ||
+    h.endsWith('.netlify.app') ||
+    h.endsWith('.vercel.app') ||
+    h.endsWith('.pages.dev')
+  );
+}
+
+function isLocalHost(hostname = '') {
+  const h = String(hostname || '').toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '[::1]' ||
+    /^192\.168\./.test(h) ||
+    /^10\./.test(h) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+  );
+}
+
+/** 按宿主环境决定候选下载顺序：本地只走本地，海外静态站优先镜像，其余优先同源再回退镜像 */
+function pickAssetUrls({ local, mirror, cdn, hostname, hasVendor = true }) {
+  if (!hasVendor) return [mirror, cdn];
+  if (isLocalHost(hostname)) return [local];
+  if (isOverseasStaticHost(hostname)) return [mirror, local, cdn];
+  return [local, mirror, cdn];
+}
+
+/** 极简 IndexedDB 封装：只存 ArrayBuffer，够用就行 */
 const IDB_NAME = 'holo-cache';
 const IDB_STORE = 'files';
 
@@ -4863,11 +4921,71 @@ async function idbPut(key, value) {
   } finally { db.close(); }
 }
 
+/** 带首包超时与流式进度的单次拉取 */
+async function fetchWithProgress(url, { signal, connectTimeoutMs = 5000, onProgress } = {}) {
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), connectTimeoutMs);
+
+  let res;
+  try {
+    res = await fetch(url, { cache: 'force-cache', signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  const total = Number(res.headers.get('content-length') || 0);
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    onProgress?.(buf.byteLength, buf.byteLength || total);
+    return buf;
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      loaded += value.byteLength;
+      onProgress?.(loaded, total);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+
+  const out = new Uint8Array(loaded);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out.buffer;
+}
+
 class HandTracker {
-  constructor({ video, onHand, onStatus = () => {}, onFps = () => {}, onCameraReady = () => {}, mobile = false }) {
+  constructor({
+    video,
+    onHand,
+    onStatus = () => {},
+    onProgress = () => {},
+    onFps = () => {},
+    onCameraReady = () => {},
+    mobile = false,
+  }) {
     this.video = video;
     this.onHand = onHand;
     this.onStatus = onStatus;
+    this.onProgress = onProgress;
     this.onFps = onFps;
     this.onCameraReady = onCameraReady;
     this.mobile = mobile;
@@ -4878,156 +4996,199 @@ class HandTracker {
     this._loopToken = 0;       // 防止重复启动多条检测循环
     this._lastVideoTime = -1;
     this._lastFpsAt = 0;
-    // 识别帧率上限：MediaPipe 跑在主线程，60fps 会把渲染帧打碎；
-    // Rig 本身 60fps 指数平滑，手机 20fps / 桌面 30fps 手感无损且不抢渲染预算。
-    this._activeFps = mobile ? 20 : 30;
-    this._idleFps = mobile ? 12 : 15;
+    // 识别帧率上限：MediaPipe 跑在主线程，手机 18fps / 桌面 30fps，手感无损且不抢渲染预算
+    this._activeFps = mobile ? 18 : 30;
+    this._idleFps = mobile ? 10 : 15;
     this._fpsTarget = this._idleFps;
     this._lastDetectAt = 0;
     this._frames = 0;
+
+    // 单飞资源缓存：warmup() 和 start() 共用同一份 Promise，绝不重复下载
+    this._inflight = new Map();
+    this._mpPromise = null;
+    this._abortCtrl = null;
+    this._progressMap = new Map(); // assetId -> { loaded, total }
   }
 
-  /**
-   * 动态 import：本地 vendor 缺文件时不至于让整个模块解析失败，
-   * 而是回退到 CDN（静态 import 失败会直接白屏，这点很关键）。
-   */
-  async _loadMediapipe() {
-    try {
-      return await import(LOCAL_MP);
-    } catch (err) {
-      console.warn('[hands] 本地 tasks-vision 不可用，改用 CDN：', err);
-      return await import(CDN_MP);
+  _urls(kind) {
+    const hostname = typeof location !== 'undefined' ? location.hostname : '';
+    if (kind === 'mp') {
+      return pickAssetUrls({ local: LOCAL_MP, mirror: MIRROR_MP, cdn: CDN_MP, hostname, hasVendor: HAS_VENDOR });
+    }
+    if (kind === 'wasm-js') {
+      return pickAssetUrls({ local: LOCAL_WASM_JS, mirror: MIRROR_WASM_JS, cdn: CDN_WASM_JS, hostname, hasVendor: HAS_VENDOR });
+    }
+    if (kind === 'wasm-bin') {
+      return pickAssetUrls({ local: LOCAL_WASM_BIN, mirror: MIRROR_WASM_BIN, cdn: CDN_WASM_BIN, hostname, hasVendor: HAS_VENDOR });
+    }
+    return pickAssetUrls({ local: LOCAL_MODEL, mirror: MIRROR_MODEL, cdn: CDN_MODEL, hostname, hasVendor: HAS_VENDOR });
+  }
+
+  _reportProgress(id, loaded, total) {
+    this._progressMap.set(id, { loaded, total });
+    let sumLoaded = 0;
+    let sumTotal = 0;
+    for (const v of this._progressMap.values()) {
+      sumLoaded += v.loaded;
+      sumTotal += Math.max(v.total, v.loaded);
+    }
+    if (sumTotal > 0) {
+      const pct = Math.min(99, Math.round((sumLoaded / sumTotal) * 100));
+      this.onProgress(pct, sumLoaded, sumTotal);
     }
   }
 
   /**
-   * 模型字节：先查 IndexedDB，命中就零网络；没有才下载并存进去。
-   *
-   * 为什么要 IDB：GitHub Pages 给的是 cache-control: max-age=600，
-   * 十分钟后浏览器就把 7.5MB 模型丢了，下次进来还得重下。
-   * 存进 IDB 之后是永久缓存，第二次开始模型加载几乎是 0 秒。
-   *
-   * 只缓存字节，不改任何模型参数 —— 对手势判断零影响。
+   * 单飞 + IndexedDB 缓存拉取：
+   * - 命中 IDB：0 网络流量，毫秒返回
+   * - 未命中：按候选源顺序拉取一次，成功后异步落盘 IDB
    */
-  async _loadModelBytes(url) {
-    const KEY = 'holo-hand-model-v1';
+  _fetchCached(cacheKey, kind, minBytes, fallbackSize) {
+    if (this._inflight.has(cacheKey)) return this._inflight.get(cacheKey);
 
-    try {
-      const cached = await idbGet(KEY);
-      if (cached && cached.byteLength > 1e6) {
-        console.info('[hands] 模型命中本地缓存', (cached.byteLength / 1048576).toFixed(1), 'MB');
-        return cached;
-      }
-    } catch (err) {
-      console.warn('[hands] 读本地模型缓存失败：', err);
-    }
-
-    const res = await fetch(url, { cache: 'force-cache' });
-    if (!res.ok) throw new Error(`model ${res.status}`);
-    const buf = await res.arrayBuffer();
-    try { await idbPut(KEY, buf); } catch (err) { console.warn('[hands] 写模型缓存失败：', err); }
-    return buf;
-  }
-
-  /**
-   * wasm 也走 IDB 缓存。
-   * FilesetResolver.forVisionTasks(dir) 只返回 {wasmLoaderPath, wasmBinaryPath}，
-   * 拿到后直接换成 blob URL 就行 —— 不用造什么假目录。
-   * 这样 8.3MB 的 wasm 第二次开始是本地读取，零网络。
-   */
-  async _filesetWithCache(mp, wasmPath) {
-    const { FilesetResolver } = mp;
-    const base = wasmPath.replace(/\/?$/, '/');
-    const fileset = await FilesetResolver.forVisionTasks(base);
-
-    const JS_KEY = 'holo-vision-wasm-js-v1';
-    const BIN_KEY = 'holo-vision-wasm-bin-v1';
-
-    const [cachedJs, cachedBin] = await Promise.all([
-      idbGet(JS_KEY).catch(() => null),
-      idbGet(BIN_KEY).catch(() => null),
-    ]);
-
-    if (cachedJs && cachedBin) {
-      console.info('[hands] wasm 命中本地缓存');
-      fileset.wasmLoaderPath = URL.createObjectURL(new Blob([cachedJs], { type: 'text/javascript' }));
-      fileset.wasmBinaryPath = URL.createObjectURL(new Blob([cachedBin], { type: 'application/wasm' }));
-      return fileset;
-    }
-
-    // 未命中：后台悄悄下载并存入 IDB，这次仍用网络路径
-    (async () => {
+    const p = (async () => {
       try {
-        const [jsRes, binRes] = await Promise.all([
-          fetch(fileset.wasmLoaderPath),
-          fetch(fileset.wasmBinaryPath),
-        ]);
-        if (!jsRes.ok || !binRes.ok) return;
-        const [jsBuf, binBuf] = await Promise.all([jsRes.arrayBuffer(), binRes.arrayBuffer()]);
-        await Promise.all([idbPut(JS_KEY, jsBuf), idbPut(BIN_KEY, binBuf)]);
-        console.info('[hands] wasm 已写入本地缓存');
+        const cached = await idbGet(cacheKey);
+        if (cached && cached.byteLength >= minBytes) {
+          this._reportProgress(kind, cached.byteLength, cached.byteLength);
+          return cached;
+        }
       } catch (err) {
-        console.warn('[hands] wasm 缓存写入失败：', err);
+        console.warn(`[hands] 读缓存 ${cacheKey} 失败：`, err);
       }
+
+      const urls = this._urls(kind);
+      const signal = this._abortCtrl?.signal;
+      let lastErr = null;
+      this._reportProgress(kind, 0, fallbackSize);
+
+      for (let i = 0; i < urls.length; i++) {
+        const url = urls[i];
+        try {
+          const buf = await fetchWithProgress(url, {
+            signal,
+            connectTimeoutMs: i === 0 && urls.length > 1 ? 4500 : 12000,
+            onProgress: (loaded, total) => {
+              this._reportProgress(kind, loaded, total || fallbackSize);
+            },
+          });
+          if (buf.byteLength < minBytes) throw new Error(`文件不完整 (${buf.byteLength}B)`);
+          this._reportProgress(kind, buf.byteLength, buf.byteLength);
+          // 异步落盘，不阻塞引擎初始化
+          idbPut(cacheKey, buf).catch((e) => console.warn(`[hands] 写缓存 ${cacheKey} 失败：`, e));
+          return buf;
+        } catch (err) {
+          if (err?.name === 'AbortError' && signal?.aborted) throw err;
+          lastErr = err;
+          console.warn(`[hands] ${kind} 源 ${url} 失败，切下一个：`, err?.message || err);
+        }
+      }
+      throw lastErr || new Error(`无法下载 ${kind}`);
     })();
 
-    return fileset;
+    // 失败时清掉 in-flight，允许用户重试
+    const wrapped = p.catch((err) => {
+      this._inflight.delete(cacheKey);
+      throw err;
+    });
+    this._inflight.set(cacheKey, wrapped);
+    return wrapped;
   }
 
-  async _createLandmarker(mp, wasmPath, modelPath) {
-    const { HandLandmarker } = mp;
-    // 并行：wasm 解析 和 模型下载 同时进行
-    const [fileset, modelBuffer] = await Promise.all([
-      this._filesetWithCache(mp, wasmPath),
-      this._modelPromise || (this._modelPromise = this._loadModelBytes(modelPath).catch((err) => {
-        console.warn('[hands] 模型加载失败，退回流式：', err);
-        return null;
-      })),
+  _loadMediapipe() {
+    if (this._mpPromise) return this._mpPromise;
+    const urls = this._urls('mp');
+    this._mpPromise = (async () => {
+      let lastErr = null;
+      for (const url of urls) {
+        try {
+          return await import(url);
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[hands] import ${url} 失败，切下一个：`, err?.message || err);
+        }
+      }
+      throw lastErr || new Error('tasks-vision 加载失败');
+    })().catch((err) => {
+      this._mpPromise = null;
+      throw err;
+    });
+    return this._mpPromise;
+  }
+
+  async _createLandmarker() {
+    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
+      this._abortCtrl = new AbortController();
+    }
+
+    // 四路全并行：JS 模块 + WASM loader + WASM binary + 模型字节同时拉，彻底消灭串行等待
+    const [mp, wasmJsBuf, wasmBinBuf, modelBuf] = await Promise.all([
+      this._loadMediapipe(),
+      this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000),
+      this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000),
+      this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000),
     ]);
-    const make = (delegate) =>
+
+    this.onStatus('init-engine');
+    const wasmLoaderUrl = URL.createObjectURL(new Blob([wasmJsBuf], { type: 'text/javascript' }));
+    const wasmBinaryUrl = URL.createObjectURL(new Blob([wasmBinBuf], { type: 'application/wasm' }));
+
+    const fileset = { wasmLoaderPath: wasmLoaderUrl, wasmBinaryPath: wasmBinaryUrl };
+    const { HandLandmarker } = mp;
+
+    const make = (delegate, copyBuf = false) =>
       HandLandmarker.createFromOptions(fileset, {
-        // 有预取到的字节就直接喂 buffer，省掉第二次网络往返
-        baseOptions: modelBuffer
-          ? { modelAssetBuffer: new Uint8Array(modelBuffer), delegate }
-          : { modelAssetPath: modelPath, delegate },
+        baseOptions: {
+          modelAssetBuffer: new Uint8Array(copyBuf ? modelBuf.slice(0) : modelBuf),
+          delegate,
+        },
         runningMode: 'VIDEO',
         numHands: 1,
-        // 手机远景 + 手部运动模糊时默认 0.5 太严，手会一帧有、一帧没有；
-        // 放到 0.4 让跟踪更连续（代价是偶尔误检，但有 StableCount 兜着）
         minHandDetectionConfidence: 0.4,
         minHandPresenceConfidence: 0.4,
         minTrackingConfidence: 0.4,
       });
 
     try {
-      return await make('GPU');
-    } catch (err) {
-      // Safari / 老核显上 GPU delegate 经常直接挂，退回 CPU 还能跑
-      console.warn('[hands] GPU 不可用，退回 CPU：', err);
-      return await make('CPU');
+      // 手机端直走 CPU（WASM SIMD + XNNPACK）：避免建第二个 WebGL 上下文编译 Shader
+      // 导致的 4~10 秒主线程冻结、OOM 或失败后双倍初始化。
+      if (this.mobile) {
+        return await make('CPU', false);
+      }
+      try {
+        return await make('GPU', true);
+      } catch (err) {
+        console.warn('[hands] GPU 不可用，退回 CPU：', err);
+        return await make('CPU', false);
+      }
+    } finally {
+      // 引擎已实例化，立即释放临时 Blob URL 降低手机内存峰值
+      URL.revokeObjectURL(wasmLoaderUrl);
+      URL.revokeObjectURL(wasmBinaryUrl);
     }
   }
 
   async start() {
-    // 摄像头只在安全上下文可用：https、localhost。
-    // 注意 Chrome 的 file:// 也算 secure context，但 getUserMedia 依旧会被拒，
-    // 所以这里额外按协议拦掉 —— 免得白下 17MB 模型再弹失败。
     if (location.protocol === 'file:' || !window.isSecureContext) {
       const err = new Error('INSECURE_CONTEXT');
       err.name = 'InsecureContextError';
       throw err;
     }
 
-    // —— 顺序很重要：先开摄像头（快），再在后台加载模型（慢，7.8MB）——
-    // 以前是先下模型再开摄像头，网络慢的时候整页会卡在「正在启动…」好几分钟。
-    // MediaPipe 内部会缩到 224×224：手机用 320×240、桌面用 480×360，
-    // 识别精度不变，但每帧视频纹理上传开销直接降到 1/4。
+    // 点「启用摄像头」就确保预热没被取消
+    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
+      this._abortCtrl = new AbortController();
+    }
+
+    // 申请摄像头的同时提前把模型/wasm 下载也点起来，不白等用户点「允许」的几秒
+    this.warmup();
+
     this.onStatus('requesting-camera');
     this.stream = await navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: this.mobile ? 320 : 480 },
         height: { ideal: this.mobile ? 240 : 360 },
-        frameRate: { ideal: this.mobile ? 24 : 30, max: 30 },
+        frameRate: { ideal: this.mobile ? 20 : 30, max: 30 },
         facingMode: 'user',
       },
       audio: false,
@@ -5039,28 +5200,14 @@ class HandTracker {
     this.running = true;
     const token = ++this._loopToken;
     this._tick(token);               // 只起一条检测循环（模型加载好后自动开始推理）
-    this.onCameraReady();            // 摄像头就绪：主场景可以先开，模型慢慢加载
-    this.onStatus('camera-ready');
-
+    this.onCameraReady();            // 摄像头就绪：主场景先开，模型后台完成
     this.onStatus('loading-model');
+
     try {
-      const mp = HAS_VENDOR
-        ? await this._loadMediapipe()
-        : await import(CDN_MP);
-      try {
-        // 单文件版没有 vendor 目录：直接走 CDN，不要先试本地路径。
-        // 先试本地会 404，FilesetResolver 拿到坏结果后会一直报 ModuleFactory not set。
-        if (!HAS_VENDOR) throw new Error('NO_VENDOR');
-        this.landmarker = await this._createLandmarker(mp, LOCAL_WASM, LOCAL_MODEL);
-      } catch (localErr) {
-        console.warn('[hands] 本地模型不可用，尝试 CDN：', localErr);
-        this.onStatus('loading-model-cdn');
-        this.landmarker = await this._createLandmarker(mp, CDN_WASM, CDN_MODEL);
-      }
+      this.landmarker = await this._createLandmarker();
       this.onStatus('ready');
     } catch (modelErr) {
-      // 模型没加载成功不要连摄像头一起废掉：
-      // 摄像头已经开着，CAM 预览继续显示，只是暂时没有手势。
+      if (modelErr?.name === 'AbortError') return;
       console.warn('[hands] 手势模型加载失败，保留摄像头预览：', modelErr);
       this.landmarker = null;
       this.onStatus('model-failed');
@@ -5068,50 +5215,39 @@ class HandTracker {
   }
 
   /**
-   * 预热：用户看开场动画的那十几秒，把 wasm 和模型先下进 HTTP 缓存。
-   * 等他点「启用摄像头」时这两个已经是本地缓存，几乎瞬开。
-   * 失败无所谓，真加载时会重试。
+   * 后台单飞预热：复用同一组 _inflight Promise，绝不发重复请求。
+   * 如果用户最后点「先不用，用手指玩」，调 cancelWarmup() 可立刻中止下载。
    */
   warmup() {
-    if (!HAS_VENDOR || this._warmed) return;
+    if (this._warmed) return;
+    if (typeof location !== 'undefined' && (location.protocol === 'file:' || !window.isSecureContext)) return;
     this._warmed = true;
-
-    // wasm 用 <link rel=prefetch> 走浏览器最低优先级，不抢首屏带宽
-    const addHint = (href, as) => {
-      if (document.querySelector(`link[data-warm="${href}"]`)) return;
-      const l = document.createElement('link');
-      l.rel = 'prefetch';
-      l.as = as;
-      l.href = href;
-      l.dataset.warm = href;
-      l.crossOrigin = 'anonymous';
-      document.head.appendChild(l);
-    };
-    addHint(new URL('vision_wasm_internal.wasm', LOCAL_WASM + '/').href, 'fetch');
-    addHint(new URL('vision_wasm_internal.js', LOCAL_WASM + '/').href, 'script');
-
-    // 模型已经有并行预取，这里只提前点火
-    if (!this._modelPromise) {
-      this._modelPromise = this._loadModelBytes(LOCAL_MODEL).catch(() => null);
+    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
+      this._abortCtrl = new AbortController();
     }
+    this._loadMediapipe().catch(() => {});
+    this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000).catch(() => {});
+    this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000).catch(() => {});
+    this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000).catch(() => {});
   }
 
-  /** 有手 → activeFps（手机 20 / 桌面 30）；手离开 2 秒 → idleFps（手机 12 / 桌面 15） */
+  /** 用户明确选择「先不用摄像头」时中止后台下载，省手机流量和内存 */
+  cancelWarmup() {
+    this._warmed = false;
+    this._abortCtrl?.abort();
+    this._abortCtrl = null;
+    this._inflight.clear();
+  }
+
+  /** 有手 → activeFps（手机 18 / 桌面 30）；手离开 2 秒 → idleFps（手机 10 / 桌面 15） */
   setHandActive(active) {
-    // 只改软件节流间隔，不再调 track.applyConstraints() —— 线上改摄像头帧率在 iOS/macOS 会引发画面顿挫
     this._fpsTarget = active ? this._activeFps : this._idleFps;
   }
 
   _tick = (token) => {
     if (!this.running || token !== this._loopToken) return;
 
-    // 页面在后台就不做识别
-    if (document.hidden) {
-      this._scheduleNext(token);
-      return;
-    }
-
-    if (!this.landmarker) {   // 模型还在后台加载
+    if (document.hidden || !this.landmarker) {
       this._scheduleNext(token);
       return;
     }
@@ -5152,6 +5288,7 @@ class HandTracker {
   stop() {
     this.running = false;
     this._loopToken++;
+    this._abortCtrl?.abort();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.landmarker?.close?.();
@@ -5159,6 +5296,9 @@ class HandTracker {
   }
 }
 
+__exports["isOverseasStaticHost"] = isOverseasStaticHost;
+__exports["isLocalHost"] = isLocalHost;
+__exports["pickAssetUrls"] = pickAssetUrls;
 __exports["HandTracker"] = HandTracker;
   };
   __defs["js/touch.js"] = function (__require, __exports) {

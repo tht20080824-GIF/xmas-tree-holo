@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { FramePacer, QualityGovernor } from '../js/perf.js';
+import { pickAssetUrls, isOverseasStaticHost, isLocalHost } from '../js/hands.js';
 
 test('FramePacer：60Hz 屏幕带 ±0.6ms 抖动时绝不误丢帧', () => {
   const pacer = new FramePacer({ targetFps: 60 });
@@ -82,4 +83,18 @@ test('QualityGovernor：连续稳帧后逐步恢复画质，不来回震荡', ()
   // 第 5 轮稳帧后恢复一档
   const up = gov.update(1.0, { fps: 60, renderCost: 4 });
   assert.ok(up && up.pr > lowered, '持续稳帧后应平滑回升 DPR');
+});
+
+test('HandTracker 选源：本地直走 vendor，海外静态站优先镜像，国内自建优先同源', () => {
+  const cfg = { local: 'LOCAL', mirror: 'MIRROR', cdn: 'CDN', hasVendor: true };
+  assert.equal(isLocalHost('127.0.0.1'), true);
+  assert.equal(isLocalHost('192.168.1.10'), true);
+  assert.equal(isOverseasStaticHost('thtdh007.cn'), true);
+  assert.equal(isOverseasStaticHost('thtdh007.github.io'), true);
+  assert.equal(isOverseasStaticHost('demo.netlify.app'), true);
+
+  assert.deepEqual(pickAssetUrls({ ...cfg, hostname: '127.0.0.1' }), ['LOCAL']);
+  assert.deepEqual(pickAssetUrls({ ...cfg, hostname: 'thtdh007.cn' }), ['MIRROR', 'LOCAL', 'CDN']);
+  assert.deepEqual(pickAssetUrls({ ...cfg, hostname: 'oss.myshop.cn' }), ['LOCAL', 'MIRROR', 'CDN']);
+  assert.deepEqual(pickAssetUrls({ ...cfg, hostname: 'thtdh007.cn', hasVendor: false }), ['MIRROR', 'CDN']);
 });
