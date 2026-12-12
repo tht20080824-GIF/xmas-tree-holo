@@ -4,11 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 
-import * as THREE from '../vendor/three.module.js';
 import { FramePacer, QualityGovernor, writeMatrixXY } from '../js/perf.js';
 import { selectAssetSources, selectDelegates } from '../js/hands.js';
 
 const root = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
+
+// 动态定位本地 three.module.js（源码发货包未拉 vendor 时退回独立矩阵参考校验，不导致单测崩溃）
+let THREE = null;
+for (const rel of ['../vendor/three.module.js', '../../vendor/three.module.js']) {
+  const full = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), rel);
+  if (fs.existsSync(full)) {
+    THREE = await import(url.pathToFileURL(full).href);
+    break;
+  }
+}
 
 test('FramePacer：60Hz 屏带 ±1ms 抖动时 100% 放行，不出现 60↔30 拍频丢帧', () => {
   const pacer = new FramePacer({ targetFps: 60 });
@@ -105,11 +114,31 @@ test('QualityGovernor：桌面端降到 minPr 后不关闭 Bloom', () => {
   assert.equal(gov.bloomEnabled, true, '桌面端不应自动关 Bloom');
 });
 
-test('writeMatrixXY：与 THREE.Object3D.updateMatrix 误差 < 1e-6', () => {
-  const obj = new THREE.Object3D();
+test('writeMatrixXY：与 THREE.Object3D.updateMatrix（及独立矩阵乘法）误差 < 1e-6', () => {
+  const obj = THREE ? new THREE.Object3D() : null;
   const out = new Float32Array(16 * 50);
 
+  // 独立参考：计算 T(px,py,pz) * Rx(rx) * Ry(ry) * S(s) 对任意测试向量的变换结果
+  const refTransform = (v, px, py, pz, rx, ry, s) => {
+    const sx = v[0] * s;
+    const sy = v[1] * s;
+    const sz = v[2] * s;
+    // Ry
+    const cy = Math.cos(ry), sny = Math.sin(ry);
+    const x1 = cy * sx + sny * sz;
+    const y1 = sy;
+    const z1 = -sny * sx + cy * sz;
+    // Rx
+    const cx = Math.cos(rx), snx = Math.sin(rx);
+    return [
+      x1 + px,
+      cx * y1 - snx * z1 + py,
+      snx * y1 + cx * z1 + pz,
+    ];
+  };
+
   let maxErr = 0;
+  const probe = [1.3, -2.1, 0.7];
   for (let i = 0; i < 50; i++) {
     const px = Math.sin(i * 1.7) * 12;
     const py = Math.cos(i * 2.3) * 10;
@@ -118,16 +147,25 @@ test('writeMatrixXY：与 THREE.Object3D.updateMatrix 误差 < 1e-6', () => {
     const ry = (i * 0.71) % (Math.PI * 2);
     const s = 0.25 + (i % 7) * 0.31;
 
-    obj.position.set(px, py, pz);
-    obj.rotation.set(rx, ry, 0);
-    obj.scale.setScalar(s);
-    obj.updateMatrix();
-
     writeMatrixXY(out, i * 16, px, py, pz, rx, ry, s);
 
-    for (let k = 0; k < 16; k++) {
-      const err = Math.abs(out[i * 16 + k] - obj.matrix.elements[k]);
-      if (err > maxErr) maxErr = err;
+    // 用矩阵直接变换测试点，与分步旋转缩放平移对比
+    const o = i * 16;
+    const tx = out[o] * probe[0] + out[o + 4] * probe[1] + out[o + 8] * probe[2] + out[o + 12];
+    const ty = out[o + 1] * probe[0] + out[o + 5] * probe[1] + out[o + 9] * probe[2] + out[o + 13];
+    const tz = out[o + 2] * probe[0] + out[o + 6] * probe[1] + out[o + 10] * probe[2] + out[o + 14];
+    const [rx0, ry0, rz0] = refTransform(probe, px, py, pz, rx, ry, s);
+    maxErr = Math.max(maxErr, Math.abs(tx - rx0), Math.abs(ty - ry0), Math.abs(tz - rz0));
+
+    if (obj) {
+      obj.position.set(px, py, pz);
+      obj.rotation.set(rx, ry, 0);
+      obj.scale.setScalar(s);
+      obj.updateMatrix();
+      for (let k = 0; k < 16; k++) {
+        const err = Math.abs(out[o + k] - obj.matrix.elements[k]);
+        if (err > maxErr) maxErr = err;
+      }
     }
   }
 
