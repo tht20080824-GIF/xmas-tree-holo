@@ -3,9 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#04070c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>HOLO TREE · 手势圣诞树</title>
   <link rel="icon" href="data:," />
-  <link href="https://fonts.googleapis.com/css2?family=Italiana&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Italiana&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <meta name="description" content="用摄像头手势控制的 3D 粒子圣诞树" />
   <style>
 /* HOLO TREE — 全部样式，不依赖任何 CSS 框架 */
@@ -23,16 +26,30 @@
 html, body {
   margin: 0;
   height: 100%;
+  height: 100dvh;
   background: #04070c;
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
     "Microsoft YaHei", system-ui, sans-serif;
   overflow: hidden;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
 }
 
-#app { position: fixed; inset: 0; }
-#app canvas { display: block; touch-action: none; cursor: grab; }
+#app {
+  position: fixed;
+  inset: 0;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+#app canvas {
+  display: block;
+  touch-action: none;
+  cursor: grab;
+  -webkit-touch-callout: none;
+}
 #app canvas:active { cursor: grabbing; }
 
 /* ------------------------------------------------- 加载遮罩 */
@@ -72,10 +89,9 @@ html, body {
   background: var(--panel);
   border: 1px solid var(--stroke);
   border-radius: 14px;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
-  contain: layout style paint;
 }
 
 body.ui-hidden #hud,
@@ -362,12 +378,11 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
 
 /* ------------------------------------------------- 手机上再收紧一点 */
 @media (max-width: 720px), (pointer: coarse) {
-  /* 移动端关闭 WebGL 画布上的 backdrop-filter：每帧 4 次全屏模糊回读是手机掉到 25fps 的头号元凶 */
-  #hud, #legend, #tools, #cam-panel, #debug {
+  /* 移动端关闭悬浮面板的 backdrop-filter 模糊：避免每帧多次回读 WebGL 帧缓冲做高斯模糊 */
+  #hud, #legend, #tools, #cam-panel, #debug, #intro-skip {
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    background: rgba(8, 14, 18, 0.84);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
+    background: rgba(8, 14, 18, 0.82);
   }
   /* 刘海/圆角屏：面板整体让开安全区，别被裁掉 */
   #hud {
@@ -752,7 +767,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
       <span class="cam-dot"></span>
       <span>CAM</span>
     </div>
-    <video id="cam-video" playsinline muted></video>
+    <video id="cam-video" playsinline webkit-playsinline="true" x5-playsinline="true" muted autoplay></video>
     <canvas id="cam-canvas" width="160" height="120"></canvas>
     <div class="cam-tip">按 C 收起</div>
   </div>
@@ -765,7 +780,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
 
   <div id="toast"></div>
 
-  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-11T17:11:27.468Z";</script>
+  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-12T19:15:58.511Z";</script>
 <script>
 /* 由 tools/bundle.mjs 生成 —— 不要手改，改源码后重新构建 */
 (function () {
@@ -796,25 +811,25 @@ const { attachPointerControls } = __require("js/touch.js");
 const { GyroControl } = __require("js/gyro.js");
 const { IntroSequence } = __require("js/intro.js");
 const { FramePacer, QualityGovernor } = __require("js/perf.js");
+const { detectPlatform, buildPerformanceProfile, normalizeWheelDelta, getViewportSize } = __require("js/platform.js");
 
-// --- 手机/小屏：降粒子、降像素比、低分辨率 Bloom，先把 60fps 稳住 ---
-const isTouchDevice = window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window;
-const isSmallScreen = Math.min(window.innerWidth, window.innerHeight) < 720;
-const isMobile = isTouchDevice || isSmallScreen;
+// --- 跨端平台识别（iOS / iPadOS / Android / macOS / Windows / Linux）与分级降载 ---
+const PLATFORM = detectPlatform();
+let PROFILE = buildPerformanceProfile(PLATFORM);
+const isTouchDevice = PLATFORM.isTouchPrimary;
+const isMobile = PLATFORM.isMobile;
 
-if (isMobile) {
-  CONFIG.particles.count = 800;         // 1600 → 800（配合八面体，PBR 三角形少 80%）
-  CONFIG.quality.snowCount = 260;
-  CONFIG.quality.maxPixelRatio = 1.25;  // 1.6² → 1.25²，像素填充率再降 39%
-  CONFIG.photos.defaultCount = 5;
-  CONFIG.ribbon.count = 3500;           // 390px 窄屏 3500 颗依然顺滑连续
-  CONFIG.ornaments.gifts = 3;
-  CONFIG.ornaments.bows = 2;
-  CONFIG.ornaments.density = 0.45;
-  CONFIG.intro.count = 6000;
-  CONFIG.intro.bloom = CONFIG.intro.mobileBloom;
-  CONFIG.vortex.count = 1000;
-}
+CONFIG.particles.count = PROFILE.treeParticles;
+CONFIG.quality.snowCount = PROFILE.snowCount;
+CONFIG.quality.maxPixelRatio = PROFILE.maxPixelRatio;
+CONFIG.photos.defaultCount = PROFILE.defaultPhotos;
+CONFIG.ribbon.count = PROFILE.ribbonCount;
+CONFIG.ornaments.gifts = PROFILE.ornamentGifts;
+CONFIG.ornaments.bows = PROFILE.ornamentBows;
+CONFIG.ornaments.density = PROFILE.ornamentDensity;
+CONFIG.intro.count = PROFILE.introCount;
+if (isMobile) CONFIG.intro.bloom = CONFIG.intro.mobileBloom;
+CONFIG.vortex.count = PROFILE.vortexCount;
 
 // ---------------------------------------------------------------- 全局错误兜底
 // 手机上出问题时，黑屏什么都看不出来。这里把错误直接画到加载层上，
@@ -887,7 +902,24 @@ const intentRec = new GestureIntent(CONFIG.intent);
 
 let tree = null;
 try {
-  tree = new HoloTree(els.app, CONFIG, { mobile: isMobile });
+  tree = new HoloTree(els.app, CONFIG, {
+    mobile: isMobile,
+    profile: PROFILE,
+    onContextLost: () => {
+      setTextIfChanged(els.status, '画面暂时挂起（系统回收显存），切回页面自动恢复…');
+    },
+    onContextRestored: () => {
+      pacer.reset(performance.now());
+      toast('画面已恢复');
+    },
+  });
+  // 拿到真实 WebGL GPU 信息后做二次校准（软件渲染 / 低端移动 GPU / 老核显即时降档）
+  if (tree.gpuInfo && (tree.gpuInfo.isSoftware || tree.gpuInfo.isLowMobileGpu || tree.gpuInfo.isIntegratedDesktop)) {
+    PROFILE = buildPerformanceProfile(PLATFORM, tree.gpuInfo);
+    CONFIG.intro.count = PROFILE.introCount;
+    tree.setPixelRatio(PROFILE.maxPixelRatio);
+    tree.setBloomEnabled(PROFILE.bloomEnabled);
+  }
 } catch (err) {
   console.error(err);
   els.loaderText.textContent = '这台设备的浏览器不支持 WebGL，换个浏览器或开硬件加速再试';
@@ -902,6 +934,7 @@ let intro = null;
 let introStarted = false;
 let introHoldStart = 0;
 let cameraSettled = false;
+let userSkippedCamera = false;
 
 function mountIntro() {
   intro = new IntroSequence({
@@ -912,6 +945,8 @@ function mountIntro() {
     },
     cfg: CONFIG.intro,
     renderer: tree.renderer,
+    mobile: isMobile,
+    profile: PROFILE,
   });
 
   const skip = document.createElement('button');
@@ -938,8 +973,8 @@ if (CONFIG.intro.enabled) {
 
 function startIntro() {
   if (!intro || introStarted) return;
-  // 只有未跳过摄像头时才在开场期间预热手势模型
-  if (!cameraSkipped) {
+  // 开场这十几秒用来预热手势模型（用户明确选择「先不用」时不再后台下模型）
+  if (!userSkippedCamera) {
     try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
   }
   closeCaptionModal();
@@ -1146,7 +1181,7 @@ function onHand(landmarks) {
   } else {
     latestHand = null;
     if (!els.camPanel.classList.contains('hidden')) ctx.clearRect(0, 0, CW, CH);
-    // 手离开 2 秒就把识别降回待机帧率，省电降温
+    // 手离开 2 秒就把识别频率降回空闲档，省电降温
     if (lastHandTrackAt && performance.now() - lastHandTrackAt > 2000) {
       lastHandTrackAt = 0;
       tracker.setHandActive(false);
@@ -1154,15 +1189,13 @@ function onHand(landmarks) {
   }
 }
 
-let currentStatusCode = '';
-let lastProgressPct = -1;
+let modelLoading = false;
 
 function statusText(code) {
-  currentStatusCode = code;
+  modelLoading = code === 'loading-model' || code === 'loading-model-cdn';
   const map = {
     'loading-model': '加载手势模型 0% · 可先滑屏玩',
-    'init-engine': '初始化手势引擎…',
-    'loading-model-cdn': '切换加速源加载模型…',
+    'loading-model-cdn': '切换备用源加载模型… · 可先滑屏玩',
     'requesting-camera': '等待摄像头授权…',
     'camera-ready': '摄像头就绪 · 正在加载手势模型…',
     ready: '手势就绪 · 手放进画面里',
@@ -1173,21 +1206,24 @@ function statusText(code) {
     'gyro-off': '倾斜控制已关闭',
     'gyro-denied': '系统没给倾斜权限 · 手指拖拽也行',
   };
-  els.status.textContent = map[code] ?? code;
+  setTextIfChanged(els.status, map[code] ?? code);
 }
 
 const tracker = new HandTracker({
   video: els.video,
+  mobile: isMobile,
+  profile: PROFILE,
+  isSoftware: !!tree.gpuInfo?.isSoftware,
   onHand,
   onStatus: statusText,
   onProgress: (pct) => {
-    if (currentStatusCode !== 'loading-model' || pct === lastProgressPct) return;
-    lastProgressPct = pct;
-    els.status.textContent = `加载手势模型 ${pct}% · 可先滑屏玩`;
+    if (!modelLoading) return;
+    setTextIfChanged(els.status, pct >= 100
+      ? '手势模型已就绪，正在初始化…'
+      : `加载手势模型 ${pct}% · 可先滑屏玩`);
   },
   onCameraReady: () => { cameraSettled = true; removeGate(); },
   onFps: (v) => { fps = v; },
-  mobile: isMobile,
 });
 
 // ------------------------------------------------------------------ 触摸 / 鼠标兜底
@@ -1219,7 +1255,8 @@ attachPointerControls(canvasEl, rig, {
       closePhoto();
       return true;
     }
-    const node = tree.pickAt(cx / window.innerWidth, cy / window.innerHeight);
+    const vp = getViewportSize();
+    const node = tree.pickAt(cx / vp.width, cy / vp.height);
     if (node) {
       const idx = tree.photos.indexOf(node);
       showTapDebug(`${tag} → 命中 #${idx}（共 ${tree.photos.length} 张）`);
@@ -1240,15 +1277,17 @@ if (isTouchDevice && els.debugBtn) {
 canvasEl.addEventListener('wheel', (e) => {
   e.preventDefault();
   rig.touch();
-  rig.nudgeZoom(e.deltaY * 0.6);
+  rig.nudgeZoom(normalizeWheelDelta(e));
 }, { passive: false });
 
 // ------------------------------------------------------------------ 键盘
 
 window.addEventListener('keydown', (e) => {
-  // 在 HUD「文字」「生肖」输入框里打字时不要触发全局快捷键
-  const tag = e.target?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+  // 在输入框里打字时禁止触发全局快捷键（修复打 r/h/d/c/1/2/空格 误触）
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) {
+    return;
+  }
   const key = e.key.toLowerCase();
   if (key === 'h') document.body.classList.toggle('ui-hidden');
   if (key === 'd') setDebug(!debugOn);
@@ -1469,30 +1508,26 @@ function feedMorphGesture(out, now) {
 }
 
 
-// ---------------------------------------------------------------- 帧率控制
-// 目标：桌面与手机均稳在 60fps，消除 60Hz 拍频丢帧与高刷屏抖动。
-// 60Hz 屏直通原生 VSync；≥90Hz 屏由 FramePacer 带容差稳锁 60fps；
-// QualityGovernor 同时监控真实 FPS + 渲染提交耗时，GPU 或 CPU 慢都能及时降画质保流畅。
-const BASE_PR = Math.min(window.devicePixelRatio || 1, CONFIG.quality.maxPixelRatio);
+// ---------------------------------------------------------------- 帧率稳控与自适应画质
+const BASE_PR = Math.min(window.devicePixelRatio || 1, PROFILE.maxPixelRatio);
 const pacer = new FramePacer({ targetFps: 60 });
 const governor = new QualityGovernor({
   basePr: BASE_PR,
-  minPr: isMobile ? 0.65 : 0.75,
-  mobile: isMobile,
-  checkIntervalSec: 1.0,
+  minPr: PROFILE.minPixelRatio,
+  mobile: isMobile || !!tree.gpuInfo?.isSoftware,
 });
+governor.bloomEnabled = PROFILE.bloomEnabled;
+
 let renderCost = 0;
 let lastFpsHudAt = 0;
-let lastPickAt = 0;
-let lastHudGestureAt = 0;
-let lastGestureText = '';
-let lastModeText = '';
-let lastFpsText = '';
+let lastHudAt = 0;
+let lastHoverPickAt = 0;
 let wasHidden = false;
 
-function setTextIfChanged(el, prev, next) {
-  if (next !== prev) el.textContent = next;
-  return next;
+/** 差异更新文本：内容没变绝不碰 DOM，避免 60Hz 无效重排 */
+function setTextIfChanged(el, text) {
+  if (!el || el.textContent === text) return;
+  el.textContent = text;
 }
 
 function formatFpsHud() {
@@ -1501,20 +1536,21 @@ function formatFpsHud() {
   return `${pacer.fps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${pct}%${bloomTag}`;
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pacer.reset(performance.now());
+});
+
 function frame(now) {
   requestAnimationFrame(frame);
-  if (document.hidden) {
-    wasHidden = true;
-    return;   // 后台不渲染，回来重置节拍器不跳帧
-  }
+  if (document.hidden) { wasHidden = true; return; }   // 后台不渲染，回来重置时钟不跳帧
   if (wasHidden) {
     wasHidden = false;
     pacer.reset(now);
   }
 
-  const pace = pacer.tick(now);
-  if (!pace.render) return;
-  const dt = pace.dt;
+  const tick = pacer.tick(now);
+  if (!tick.render) return;
+  const dt = tick.dt;
 
   if (now - handSeenAt > 400) latestHand = null; // 手离开画面一段时间就当作没手
 
@@ -1526,9 +1562,10 @@ function frame(now) {
       const waited = (now - introHoldStart) / 1000;
       if (cameraSettled || waited >= CONFIG.intro.startDelay) startIntro();
       else {
-        els.loaderText.textContent = isTouchDevice
-          ? '正在准备摄像头…（可直接开始）'
-          : '等待摄像头授权…（最多 15 秒）';
+        setTextIfChanged(
+          els.loaderText,
+          isTouchDevice ? '正在准备摄像头…（可直接开始）' : '等待摄像头授权…（最多 15 秒）',
+        );
         return;
       }
     } else {
@@ -1551,17 +1588,17 @@ function frame(now) {
     rig.update(dt, null);
     tree.update(dt, rig);
     renderCost = tree.lastRenderCost || 0;
-    const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
-    if (govRes) {
-      tree.setPixelRatio(govRes.pr);
-      tree.setBloomEnabled(govRes.bloomEnabled);
+    const adj = governor.update(dt, { fps: pacer.fps, renderCost });
+    if (adj) {
+      tree.setPixelRatio(adj.pr);
+      tree.setBloomEnabled(adj.bloomEnabled);
     }
-    lastGestureText = setTextIfChanged(els.gesture, lastGestureText, '🔄 恢复中');
-    lastModeText = setTextIfChanged(els.mode, lastModeText, '散开 → 聚合（完成前不响应手势）');
+    setTextIfChanged(els.gesture, '🔄 恢复中');
+    setTextIfChanged(els.mode, '散开 → 聚合（完成前不响应手势）');
     els.handDot.classList.remove('on');
     if (now - lastFpsHudAt > 500) {
       lastFpsHudAt = now;
-      lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
+      setTextIfChanged(els.fps, formatFpsHud());
     }
     return;
   }
@@ -1600,40 +1637,40 @@ function frame(now) {
   }
   frame._wasPinched = out.pinched;
 
-  // 手悬停在相框上时放大一点（限频 20Hz，避免每帧 60 次射线检测）
+  // 手悬停在相框上时放大一点（限频 20Hz，避免每帧对照片树做射线检测）
   if (out.hand && !tree.focusedPhoto) {
-    if (now - lastPickAt >= 50) {
-      lastPickAt = now;
+    if (now - lastHoverPickAt >= 50) {
+      lastHoverPickAt = now;
       tree.setHovered(tree.pickAt(out.hand.x, out.hand.y));
     }
-  } else if (!out.hand && tree.hovered) {
+  } else if (!out.hand) {
     tree.setHovered(null);
   }
 
   rig.update(dt, out.hand);
   tree.update(dt, rig);
   renderCost = tree.lastRenderCost || 0;
-
-  const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
-  if (govRes) {
-    tree.setPixelRatio(govRes.pr);
-    tree.setBloomEnabled(govRes.bloomEnabled);
+  const adj = governor.update(dt, { fps: pacer.fps, renderCost });
+  if (adj) {
+    tree.setPixelRatio(adj.pr);
+    tree.setBloomEnabled(adj.bloomEnabled);
   }
 
-  // 画面上的手部指示点（translate3d 走 GPU 合成层）
+  // 画面上的手部指示点（用 translate3d 走独立合成层，适配 visualViewport）
   if (out.hand) {
     els.handDot.classList.add('on');
-    const x = out.hand.x * window.innerWidth;
-    const y = out.hand.y * window.innerHeight;
-    els.handDot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    const vp = getViewportSize();
+    const x = out.hand.x * vp.width;
+    const y = out.hand.y * vp.height;
+    els.handDot.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
   } else {
     els.handDot.classList.remove('on');
   }
 
-  // HUD：只在文本变化或 150ms 采样点写 DOM，避免 60Hz 触发整个面板重排重绘
-  const shownCount = out.hand ? fingerCountOf(out) : -1;
-  if (now - lastHudGestureAt >= 150 || now < intentFlashUntil || !out.hand) {
-    lastHudGestureAt = now;
+  // HUD（150ms 节流 + 差异写入，消除 60Hz DOM 重排）
+  if (now - lastHudAt >= 150) {
+    lastHudAt = now;
+    const shownCount = out.hand ? fingerCountOf(out) : -1;
     const diag = out.hand
       ? ` · [${out.hand.extended.map((e) => (e ? 1 : 0)).join('')}] · 张 ${out.openness.toFixed(2)}`
       : '';
@@ -1643,38 +1680,29 @@ function frame(now) {
     else gestureText = GESTURE_LABEL[out.gesture] ?? out.gesture;
     gestureText += diag;
 
-    // 按住「1」= 爱心、「2」= 生肖：显示进度，用户知道还要停多久
     const hold = morphRouter.holdProgress(shownCount, now);
     if (hold > 0.05) {
       const tag = shownCount === 1 ? '❤️' : '🐭';
       gestureText += ` · ${tag} ${Math.round(hold * 100)}%`;
     }
 
-    lastGestureText = setTextIfChanged(
-      els.gesture,
-      lastGestureText,
-      now < intentFlashUntil ? intentFlash : gestureText,
-    );
+    setTextIfChanged(els.gesture, now < intentFlashUntil ? intentFlash : gestureText);
+    const dirText = rig.spinDir > 0 ? '▶ 右转' : rig.spinDir < 0 ? '◀ 左转' : '自然自转';
+    const seqStep = morphRouter.seq.step;
+    let seqHint = '';
+    if (seqStep > 0) {
+      seqHint = ` · 👣 ${seqStep}/4`;
+      const need = morphRouter.expectedCount();
+      if (need && shownCount !== need && now - (seqStallAt || 0) > 1200) {
+        seqHint += ` · 需要 ${need} 指`;
+      }
+    }
+    setTextIfChanged(els.mode, `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`);
   }
 
-  const dirText = rig.spinDir > 0 ? '▶ 右转' : rig.spinDir < 0 ? '◀ 左转' : '自然自转';
-  const seqStep = morphRouter.seq.step;
-  let seqHint = '';
-  if (seqStep > 0) {
-    seqHint = ` · 👣 ${seqStep}/4`;
-    const need = morphRouter.expectedCount();
-    if (need && shownCount !== need && now - (seqStallAt || 0) > 1200) {
-      seqHint += ` · 需要 ${need} 指`;
-    }
-  }
-  lastModeText = setTextIfChanged(
-    els.mode,
-    lastModeText,
-    `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`,
-  );
   if (now - lastFpsHudAt > 500) {
     lastFpsHudAt = now;
-    lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
+    setTextIfChanged(els.fps, formatFpsHud());
   }
 
   if (debugOn && now - lastDebugAt > 150) {
@@ -1685,6 +1713,7 @@ function frame(now) {
           ? new Date(window.__HOLO_BUILD__).toLocaleString('zh-CN', { hour12: false })
           : 'dev'
       }`,
+      `平台 ${PLATFORM.os}/${PLATFORM.browser} · 档位 ${PROFILE.tier}${tree.gpuInfo?.isSoftware ? ' (SW)' : ''}`,
       `画面 ${formatFpsHud()}`,
       `手势识别 ${fps} fps`,
       `张开度 ${out.openness.toFixed(2)}  (张开>${CONFIG.gesture.openOn} / 握拳<${CONFIG.gesture.fistOn})`,
@@ -1713,6 +1742,7 @@ function scheduleResize() {
 window.addEventListener('resize', scheduleResize);
 window.addEventListener('orientationchange', scheduleResize);
 window.visualViewport?.addEventListener('resize', scheduleResize);
+window.addEventListener('pagehide', () => tracker.stop());
 
 requestAnimationFrame(frame);
 
@@ -1796,7 +1826,9 @@ function setGateState(state) {
   } else {
     btn.disabled = false;
     btn.textContent = '启用摄像头';
-    note.textContent = '';
+    note.textContent = PLATFORM.isWeChat
+      ? '若微信内无法开摄像头，可点右上角「···」选「在浏览器打开」，或直接点下方用手指玩。'
+      : '';
   }
 
   if (state === 'insecure') {
@@ -1823,35 +1855,33 @@ function removeGate() {
   setTimeout(() => gate.remove(), 400);
 }
 
-let cameraSkipped = false;
+let warmupTimer = 0;
 
 gate.addEventListener('click', (e) => {
   const action = e.target?.dataset?.action;
   if (action === 'start') {
-    cameraSkipped = false;
+    clearTimeout(warmupTimer);
     startCamera();
   }
   if (action === 'skip') {
-    cameraSkipped = true;
-    cameraSettled = true;   // 用户明确不启用摄像头 → 立刻停掉后台模型预热，省流量省内存
+    clearTimeout(warmupTimer);
+    userSkippedCamera = true;
     tracker.cancelWarmup();
+    cameraSettled = true;   // 用户明确不启用摄像头 → 开场不必再等
     removeGate();
   }
 });
 
-// 手机上必须先有一次点击（iOS 的硬性要求）；桌面直接尝试
-if (isTouchDevice) {
+// iOS / 移动端 / 内置浏览器必须先由用户点击触发授权；桌面浏览器直接尝试
+if (PLATFORM.needsCameraGesture) {
   setGateState('idle');
-  // 用户看引导卡片的 2~4 秒就提前在后台单飞拉模型；如果点跳过会立刻 abort
-  setTimeout(() => {
-    if (!cameraSkipped && !cameraStarting) tracker.warmup();
-  }, 500);
+  warmupTimer = setTimeout(() => tracker.warmup(), 500);
 } else {
   startCamera();
 }
 
 // 方便调试
-window.__holo = { tree, rig, recognizer, tracker, pacer, governor };
+window.__holo = { tree, rig, recognizer, tracker, platform: PLATFORM, profile: PROFILE };
 
   };
   __defs["js/config.js"] = function (__require, __exports) {
@@ -2901,36 +2931,23 @@ const { ribbonRevealAt, ribbonPoint, RIBBON_TURNS } = __require("js/ribbon-math.
 const { giftShape, bowShape, placeShape } = __require("js/ornament-shapes.js");
 const { placeOrnaments, makeScatterPoint } = __require("js/ornament-math.js");
 const { MODE } = __require("js/gesture.js");
+const { writeMatrixXY } = __require("js/perf.js");
+const { classifyGpuRenderer, getViewportSize } = __require("js/platform.js");
 
 const TMP_OBJ = new THREE.Object3D();
 const TMP_COLOR = new THREE.Color();
-
-/**
- * 直接把 位置 + Euler(rx, ry, 0, 'XYZ') + 均匀缩放 s 写入 InstancedMesh 的 Float32Array。
- * 比每帧调数千次 Object3D.updateMatrix()（Euler→Quaternion→Matrix4）快 4~5 倍且零中间对象。
- */
-function writeMatrixXY(arr, offset, x, y, z, rx, ry, s) {
-  const cx = Math.cos(rx);
-  const sx = Math.sin(rx);
-  const cy = Math.cos(ry);
-  const sy = Math.sin(ry);
-  arr[offset] = cy * s;
-  arr[offset + 1] = sx * sy * s;
-  arr[offset + 2] = -cx * sy * s;
-  arr[offset + 3] = 0;
-  arr[offset + 4] = 0;
-  arr[offset + 5] = cx * s;
-  arr[offset + 6] = sx * s;
-  arr[offset + 7] = 0;
-  arr[offset + 8] = sy * s;
-  arr[offset + 9] = -sx * cy * s;
-  arr[offset + 10] = cx * cy * s;
-  arr[offset + 11] = 0;
-  arr[offset + 12] = x;
-  arr[offset + 13] = y;
-  arr[offset + 14] = z;
-  arr[offset + 15] = 1;
-}
+const TMP_SIZE = new THREE.Vector2();
+const TMP_DIR = new THREE.Vector3();
+const TMP_FOCUS_POS = new THREE.Vector3();
+const TMP_HOME_POS = new THREE.Vector3();
+const TMP_HOME_QUAT = new THREE.Quaternion();
+const TMP_RIGHT = new THREE.Vector3();
+const TMP_WORLD = new THREE.Vector3();
+const TMP_EDGE = new THREE.Vector3();
+const TMP_TO_CAM = new THREE.Vector3();
+const TMP_NORMAL = new THREE.Vector3();
+const TMP_QUAT = new THREE.Quaternion();
+const TMP_NDC_V3 = new THREE.Vector3();
 
 function radialTexture(inner, outer, size = 256) {
   const canvas = document.createElement('canvas');
@@ -3024,32 +3041,51 @@ function ornamentTexture(kind) {
   return tex;
 }
 
+/** 检测当前 WebGL 上下文是否支持半浮点 FBO，老安卓 WebView 不支持时退回 UnsignedByte 防黑屏 */
+function createSafeComposer(renderer, width, height) {
+  const gl = renderer.getContext();
+  const isWebGL2 = renderer.capabilities?.isWebGL2;
+  const hasHalfFloatFBO = isWebGL2
+    ? Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+    : Boolean(gl.getExtension('EXT_color_buffer_half_float') && gl.getExtension('OES_texture_half_float'));
+
+  if (hasHalfFloatFBO) return new EffectComposer(renderer);
+
+  const pr = renderer.getPixelRatio();
+  const rt = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width * pr)),
+    Math.max(1, Math.round(height * pr)),
+    { type: THREE.UnsignedByteType },
+  );
+  return new EffectComposer(renderer, rt);
+}
+
 class HoloTree {
-  constructor(container, cfg = CONFIG, { mobile = cfg.particles.count < 1200 } = {}) {
+  constructor(container, cfg = CONFIG, {
+    mobile = false,
+    profile = null,
+    onContextLost = null,
+    onContextRestored = null,
+  } = {}) {
     this.cfg = cfg;
-    this.mobile = mobile;
+    this.mobile = !!mobile;
+    this.profile = profile;
+    this._bloomScale = profile?.bloomScale ?? (this.mobile ? 0.35 : 0.5);
+    this._minPr = profile?.minPixelRatio ?? (this.mobile ? 0.65 : 0.75);
+    this._onContextLost = onContextLost;
+    this._onContextRestored = onContextRestored;
+    this.contextLost = false;
+    this.gpuRenderer = '';
+    this.gpuInfo = { isSoftware: false, isLowMobileGpu: false, isIntegratedDesktop: false };
+    this.maxPointSize = profile?.maxPointSize ?? (this.mobile ? 56 : 96);
     this.container = container;
     this.mode = MODE.TREE;
     this.time = 0;
     this.textActive = false;
-    this._bloomEnabled = true;
-    this._bloomScale = mobile ? 0.35 : 0.5;
-    this._sizeVec = new THREE.Vector2();
 
-    // 相框交互 + 复用临时向量（避免每帧 new Vector3/Quaternion 触发 GC 抖动）
+    // 相框交互
     this.raycaster = new THREE.Raycaster();
     this._ndc = new THREE.Vector2();
-    this._pickRight = new THREE.Vector3();
-    this._pickWorld = new THREE.Vector3();
-    this._pickEdge = new THREE.Vector3();
-    this._pickToCam = new THREE.Vector3();
-    this._pickNormal = new THREE.Vector3();
-    this._pickNdc = new THREE.Vector3();
-    this._pickQuat = new THREE.Quaternion();
-    this._focusDir = new THREE.Vector3();
-    this._focusPos = new THREE.Vector3();
-    this._focusHomePos = new THREE.Vector3();
-    this._focusHomeQuat = new THREE.Quaternion();
     this.photos = [];
     this.hovered = null;
 
@@ -3073,35 +3109,74 @@ class HoloTree {
   // ---------------------------------------------------------------- setup
 
   _initRenderer() {
-    // 主场景走 EffectComposer 离屏渲染目标，默认后缓冲的 MSAA 不生效反而占显存带宽；直接关闭。
+    const { width, height } = getViewportSize();
+    // 主链路走 EffectComposer 离屏合成，后缓冲 MSAA 既不生效又白占显存与带宽，直接关掉。
     this.renderer = new THREE.WebGLRenderer({
       antialias: false,
       powerPreference: 'high-performance',
+      failIfMajorPerformanceCaveat: false,
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.cfg.quality.maxPixelRatio));
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(width, height);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.container.appendChild(this.renderer.domElement);
+
+    // 探测真实 GPU 与硬件点精灵上限，避免低端/软件渲染器超限卡死
+    try {
+      const gl = this.renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      this.gpuRenderer = String(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl.getParameter(gl.RENDERER) || ''));
+      this.gpuInfo = classifyGpuRenderer(this.gpuRenderer);
+      const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+      if (range && range[1] > 0) {
+        this.maxPointSize = Math.max(16, Math.min(this.maxPointSize, range[1]));
+      }
+    } catch (err) {
+      console.warn('[tree] WebGL 能力探测跳过：', err);
+    }
+
+    // iOS Safari / Android 切后台或低内存会回收 WebGL 上下文：监听并优雅恢复，防永久黑屏
+    const canvas = this.renderer.domElement;
+    this._handleContextLost = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this._onContextLost?.();
+    };
+    this._handleContextRestored = () => {
+      this.contextLost = false;
+      this.resize();
+      this._onContextRestored?.();
+    };
+    canvas.addEventListener('webglcontextlost', this._handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this._handleContextRestored, false);
   }
 
   _initScene() {
     const { camera: camCfg, palette } = this.cfg;
+    const { width, height } = getViewportSize();
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(palette.bg);
     this.scene.fog = new THREE.Fog(palette.bg, 52, 110);
 
-    this.camera = new THREE.PerspectiveCamera(camCfg.fov, window.innerWidth / window.innerHeight, 0.1, 200);
+    this.camera = new THREE.PerspectiveCamera(camCfg.fov, width / height, 0.1, 200);
     this.camera.position.set(0, 1.6, camCfg.baseDistance);
     this.camera.lookAt(0, 0.4, 0);
 
-    // 金属装饰球、金色相框要反射环境才好看
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    // 软件渲染器跳过 PMREM 立方体贴图烘焙（避免启动冻结数秒），改用更强环境光兜底
+    const wantEnv = (this.profile?.useEnvMap ?? true) && !this.gpuInfo.isSoftware;
+    if (wantEnv) {
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer);
+        this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        pmrem.dispose();
+      } catch (err) {
+        console.warn('[tree] PMREM 环境贴图不可用，降级为纯光照：', err);
+      }
+    }
 
-    this.scene.add(new THREE.AmbientLight(0x8899aa, 0.55));
+    this.scene.add(new THREE.AmbientLight(0x8899aa, wantEnv ? 0.55 : 0.95));
 
     const key = new THREE.DirectionalLight(0xfff0d0, 2.1);
     key.position.set(9, 14, 8);
@@ -3140,15 +3215,15 @@ class HoloTree {
     const { count } = this.cfg.particles;
     const { palette } = this.cfg;
 
-    // 移动端用 8 面八面体替代 20 面二十面体：屏幕只有几像素肉眼无差，但 PBR 三角形直接少 60%
-    const geometry = this.mobile
-      ? new THREE.OctahedronGeometry(0.085, 0)
+    // 移动端 / 低档 GPU 用 8 面八面体（PBR 三角形减少 80%），默认不透明恢复硬件 Early-Z
+    const useOcta = (this.profile?.useOctahedron ?? this.mobile) || this.gpuInfo.isSoftware || this.gpuInfo.isLowMobileGpu;
+    const geometry = useOcta
+      ? new THREE.OctahedronGeometry(0.088, 0)
       : new THREE.IcosahedronGeometry(0.085, 0);
     const material = new THREE.MeshStandardMaterial({
       metalness: 0.5,
       roughness: 0.35,
       envMapIntensity: 1.3,
-      // 默认不透明 + 开启深度写入，让 GPU Early-Z 生效；仅在文字态淡出时才临时切 transparent
       transparent: false,
       depthWrite: true,
       opacity: 1,
@@ -3190,8 +3265,8 @@ class HoloTree {
   }
 
   _initTextPoints() {
-    // 文字用高密度粒子：移动端 6000 点在窄屏已足够密，减少变形/消散期上传与着色开销
-    const n = this.mobile ? 6000 : 14000;
+    // 文字用高密度粒子：按设备性能档位分配，移动端/低端机不掉帧
+    const n = this.profile?.textCount ?? (this.mobile ? 6000 : (this.cfg.particles.count >= 1500 ? 14000 : 9000));
     this.textKind = 'text';      // 'text' | 'heart'
     this.heartState = null;
     this._heartT = 0;
@@ -3353,6 +3428,7 @@ class HoloTree {
         uMap: { value: radialTexture('rgba(255,246,220,1)', 'rgba(255,150,70,0.38)', 128) },
         uScale: { value: 600 },
         uPixelRatio: { value: this.renderer.getPixelRatio() },
+        uMaxPointSize: { value: this.maxPointSize },
       },
       vertexShader: `
         attribute vec3 aColor;
@@ -3360,13 +3436,21 @@ class HoloTree {
         attribute float aSize;
         uniform float uScale;
         uniform float uPixelRatio;
+        uniform float uMaxPointSize;
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
+          if (aSize <= 0.0001 || aAlpha <= 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 0.0;
+            vAlpha = 0.0;
+            vColor = vec3(0.0);
+            return;
+          }
           vColor = aColor;
           vAlpha = aAlpha;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = max(1.0, aSize * uPixelRatio * (uScale / -mv.z));
+          gl_PointSize = clamp(aSize * uPixelRatio * (uScale / max(0.15, -mv.z)), 1.0, uMaxPointSize);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -3375,7 +3459,9 @@ class HoloTree {
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
+          if (vAlpha <= 0.002) discard;
           vec4 tex = texture2D(uMap, gl_PointCoord);
+          if (tex.a <= 0.004) discard;
           gl_FragColor = vec4(vColor, tex.a * vAlpha);
         }
       `,
@@ -3405,6 +3491,7 @@ class HoloTree {
       baseRadius: radius,
       colorA: this.cfg.ribbon.colorA,
       colorB: this.cfg.ribbon.colorB,
+      maxPointSize: this.maxPointSize,
     });
     this.treeRoot.add(this.ribbon.points);
 
@@ -3501,10 +3588,10 @@ class HoloTree {
     const stiffness = this.mode === MODE.TREE ? 3.6 : 2.1;
     const k = 1 - Math.exp(-stiffness * dt);
     const rotRate = this.mode === MODE.TREE ? 0.15 : 0.9;
+    const matArr = this.ornamentMesh.instanceMatrix.array;
     const pos = this.ornamentPos;
     const seed = this.ornamentSeed;
     const size = this.ornamentSize;
-    const matArr = this.ornamentMesh.instanceMatrix.array;
 
     for (let i = 0; i < this.ornamentCount; i++) {
       const i3 = i * 3;
@@ -3514,9 +3601,9 @@ class HoloTree {
       const px = (pos[i3] += (target[i3] - pos[i3]) * k);
       const py = (pos[i3 + 1] += (target[i3 + 1] - pos[i3 + 1]) * k + noise * 0.02);
       const pz = (pos[i3 + 2] += (target[i3 + 2] - pos[i3 + 2]) * k);
-      const sc = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd));
 
-      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * rotRate, sd * 3, sc);
+      const s = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd));
+      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * rotRate, sd * 3, s);
     }
     this.ornamentMesh.instanceMatrix.needsUpdate = true;
   }
@@ -3766,9 +3853,9 @@ class HoloTree {
     const target = f.closing ? 0 : 1;
     f.t += (target - f.t) * (1 - Math.exp(-7 * dt));
 
-    const dir = this._focusDir.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    const dir = TMP_DIR.set(0, 0, -1).applyQuaternion(cam.quaternion);
     const dist = 4.6;
-    const focusPos = this._focusPos.copy(cam.position).addScaledVector(dir, dist);
+    const focusPos = TMP_FOCUS_POS.copy(cam.position).addScaledVector(dir, dist);
 
     // 让照片高约占画面 62%，手机竖屏也不会顶出边界
     const visH = 2 * dist * Math.tan((cam.fov * Math.PI / 180) / 2);
@@ -3776,17 +3863,19 @@ class HoloTree {
 
     // 原位姿要每帧重算：树一直在转，旧的世界坐标会飘
     const home = node.userData.focusHome;
-    const homePos = this._focusHomePos;
-    const homeQuat = this._focusHomeQuat;
+    let homePos;
+    let homeQuat;
     let homeScale;
     if (home) {
       home.parent.updateMatrixWorld();
-      homePos.copy(home.local.position).applyMatrix4(home.parent.matrixWorld);
-      home.parent.getWorldQuaternion(homeQuat).multiply(home.local.quaternion);
+      homePos = TMP_HOME_POS.copy(home.local.position).applyMatrix4(home.parent.matrixWorld);
+      homeQuat = home.parent
+        .getWorldQuaternion(TMP_HOME_QUAT)
+        .multiply(home.local.quaternion);
       homeScale = home.local.scale.x;
     } else {
-      homePos.copy(focusPos);
-      homeQuat.copy(cam.quaternion);
+      homePos = TMP_HOME_POS.copy(focusPos);
+      homeQuat = TMP_HOME_QUAT.copy(cam.quaternion);
       homeScale = targetScale;
     }
 
@@ -3832,13 +3921,12 @@ class HoloTree {
     const H = window.innerHeight;
     const px = x01 * W;
     const py = y01 * H;
-    const right = this._pickRight.setFromMatrixColumn(this.camera.matrixWorld, 0);
-    const world = this._pickWorld;
-    const edge = this._pickEdge;
-    const toCam = this._pickToCam;
-    const normal = this._pickNormal;
-    const ndc = this._pickNdc;
-    const quat = this._pickQuat;
+    const right = TMP_RIGHT.setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const world = TMP_WORLD;
+    const edge = TMP_EDGE;
+    const toCam = TMP_TO_CAM;
+    const normal = TMP_NORMAL;
+    const quat = TMP_QUAT;
 
     let best = null;
     let bestScore = Infinity;
@@ -3853,7 +3941,7 @@ class HoloTree {
       normal.set(0, 0, 1).applyQuaternion(node.getWorldQuaternion(quat));
       if (normal.dot(toCam) < 0.15) continue;   // 背对镜头的不算
 
-      ndc.copy(world).project(this.camera);
+      const ndc = TMP_NDC_V3.copy(world).project(this.camera);
       if (ndc.z > 1) continue;
       const sx = (ndc.x * 0.5 + 0.5) * W;
       const sy = (-ndc.y * 0.5 + 0.5) * H;
@@ -3978,22 +4066,25 @@ class HoloTree {
   }
 
   _initComposer() {
-    const size = this.renderer.getSize(this._sizeVec);
-    this.composer = new EffectComposer(this.renderer);
+    const size = this.renderer.getSize(TMP_SIZE);
+    this.composer = createSafeComposer(this.renderer, size.x, size.y);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     const { strength, radius, threshold } = this.cfg.quality.bloom;
-    // bloom 降采样算：桌面 0.5x，手机 0.35x（模糊本身对分辨率不敏感，可砍掉 75%~88% 填充开销）
+    // bloom 在降采样分辨率下算（桌面 0.5×，手机 0.35×，低端 0.25×），显著降低 GPU 像素填充压力
     const bw = Math.max(1, Math.round(size.x * this._bloomScale));
     const bh = Math.max(1, Math.round(size.y * this._bloomScale));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(bw, bh), strength, radius, threshold);
+    if (this.profile?.bloomEnabled === false || this.gpuInfo.isSoftware) {
+      this.bloom.enabled = false;
+    }
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
   }
 
-  /** 极端低端手机兜底：DPR 触底仍不流畅时可临时关掉 Bloom 直出 */
+  /** 动态开关 Bloom（移动端低帧率兜底） */
   setBloomEnabled(enabled) {
-    this._bloomEnabled = !!enabled;
+    if (this.bloom) this.bloom.enabled = !!enabled;
   }
 
   // ---------------------------------------------------------------- actions
@@ -4603,10 +4694,13 @@ class HoloTree {
     }
 
     // 相机：绕树转由 treeRoot 承担，所以相机只沿 z 推拉，保持构图稳定
-    // 文字形态期间冻结机位，保证文字一直正对屏幕
+    // 文字形态期间冻结机位，并同步 rig.yaw 防止退出文字态瞬间跳角
     if (!this.textActive) {
       this.treeRoot.rotation.y = rig.yaw;
       this.treeRoot.rotation.x = rig.pitch;
+    } else if (rig) {
+      rig.yaw = this.treeRoot.rotation.y;
+      rig.yawTarget = this.treeRoot.rotation.y;
     }
     const zTo = this.cfg.camera.baseDistance * rig.distanceFactor;
     const yTo = 1.6 + rig.pitch * 4;
@@ -4633,31 +4727,30 @@ class HoloTree {
       this.camera.lookAt(0, 0.4, 0);
     }
 
-    // 树身粒子在文字阶段淡出/淡入；完全透明时直接隐藏并跳过矩阵上传
+    // 树身粒子在文字阶段淡出/淡入；完全透明时隐藏跳过绘制与矩阵上传
     this._treeOpacity += (this._treeOpacityTarget - this._treeOpacity) * (1 - Math.exp(-7 * dt));
     const op = this._treeOpacity;
+    const treeVis = op >= 0.01;
+    this.particles.visible = treeVis;
     const pmat = this.particles.material;
     if (Math.abs(pmat.opacity - op) > 0.003) {
-      const needTransparent = op < 0.995;
-      if (pmat.transparent !== needTransparent) {
-        pmat.transparent = needTransparent;
-        pmat.depthWrite = !needTransparent;
+      const wantTransparent = op < 0.995;
+      if (pmat.transparent !== wantTransparent) {
+        pmat.transparent = wantTransparent;
+        pmat.depthWrite = !wantTransparent;
         pmat.needsUpdate = true;
       }
       pmat.opacity = op;
     }
-    this.particles.visible = op > 0.005;
-    if (this.particles.visible) this._updateParticles(dt, t);
+    this._updateParticles(dt, t);
     this._updateVortex(dt);
     if (this.textPhase === 'dissolve') this._updateDissolve(dt);
     else this._updateTextPoints(dt);
 
-    // 装饰球/照片：轻微上下浮动 + 缓慢自转（隐藏时跳过遍历）
-    if (this.decor.visible) {
-      this.decor.rotation.y += dt * 0.12;
-      for (const item of this.decor.children) {
-        item.position.y = item.userData.baseY + Math.sin(t * 0.8 + item.userData.phase) * 0.45;
-      }
+    // 装饰球/照片：轻微上下浮动 + 缓慢自转
+    this.decor.rotation.y += dt * 0.12;
+    for (const item of this.decor.children) {
+      item.position.y = item.userData.baseY + Math.sin(t * 0.8 + item.userData.phase) * 0.45;
     }
 
     // 星星呼吸
@@ -4681,11 +4774,12 @@ class HoloTree {
     if (this._starFlash > 0.001) this._starFlash *= Math.exp(-2.2 * dt);
     else this._starFlash = 0;
 
-    // 光带：树形态下常亮；生长期间强制可见；完全透明时隐藏省去 9000 粒子绘制
+    // 光带：树形态下常亮；生长期间强制可见；完全透明时直接隐藏跳过绘制
     const ribbonTarget = Math.max(this.mode === MODE.TREE ? 1 : 0, this._ribbonGrowing ? 1 : 0);
     this._ribbonOpacity += (ribbonTarget - this._ribbonOpacity) * (1 - Math.exp(-4 * dt));
-    this.ribbon.points.visible = this._ribbonOpacity > 0.005;
-    if (this.ribbon.points.visible) {
+    const ribbonVis = this._ribbonOpacity >= 0.005 || this._ribbonGrowing;
+    this.ribbon.points.visible = ribbonVis;
+    if (ribbonVis) {
       this.ribbon.update(
         dt,
         this.camera,
@@ -4697,23 +4791,27 @@ class HoloTree {
     }
     this._updateOrnaments(dt, this.time);
 
+    if (this.contextLost) {
+      this.lastRenderCost = 0;
+      return;
+    }
     const __t0 = performance.now();
-    if (this._bloomEnabled) this.composer.render();
-    else this.renderer.render(this.scene, this.camera);
-    // 渲染耗时：main 用它配合真实 FPS 一起做自适应降级
+    this.composer.render();
+    // 渲染耗时：main 用它区分「渲染慢」和「屏幕慢」，也是自适应降级的依据
     this.lastRenderCost = performance.now() - __t0;
   }
 
   _updateParticles(dt, t) {
+    if (!this.particles.visible) return;
     const count = this.cfg.particles.count;
     const target = this.mode === MODE.TREE ? this.treeTarget : this.scatterTarget;
     const stiffness = this.mode === MODE.TREE ? 3.6 : 2.1;
     const k = 1 - Math.exp(-stiffness * dt);
-    const scaleMul = this.textActive ? 0.32 : 1;
+    const textMul = this.textActive ? 0.32 : 1;
+    const matArr = this.particles.instanceMatrix.array;
     const pos = this.pos;
     const seed = this.seed;
     const size = this.size;
-    const matArr = this.particles.instanceMatrix.array;
 
     for (let i = 0; i < count; i++) {
       const i3 = i * 3;
@@ -4723,9 +4821,9 @@ class HoloTree {
       const px = (pos[i3] += (target[i3] - pos[i3]) * k);
       const py = (pos[i3 + 1] += (target[i3 + 1] - pos[i3 + 1]) * k + noise * 0.02);
       const pz = (pos[i3 + 2] += (target[i3 + 2] - pos[i3 + 2]) * k);
-      const sc = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd)) * scaleMul;
 
-      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * 0.4, sd * 3, sc);
+      const s = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd)) * textMul;
+      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * 0.4, sd * 3, s);
     }
     this.particles.instanceMatrix.needsUpdate = true;
   }
@@ -4769,23 +4867,25 @@ class HoloTree {
     }
   }
 
-  /** 动态画质：按帧率需要调低/恢复像素比（保持 60fps 流畅） */
+  /** 动态画质：按帧率需要调低/恢复像素比（桌面下限 0.75，移动端下限 0.65/0.60） */
   setPixelRatio(pr) {
-    const target = Math.max(0.65, Math.min(window.devicePixelRatio || 1, pr));
+    const floor = this._minPr ?? (this.mobile ? 0.65 : 0.75);
+    const target = Math.max(floor, Math.min(window.devicePixelRatio || 1, pr));
     if (Math.abs(this.renderer.getPixelRatio() - target) < 0.02) return;
+    const { width, height } = getViewportSize();
     this.renderer.setPixelRatio(target);
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.composer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(width, height);
+    this.composer.setSize(width, height);
     this._syncBloomSize();
     if (this.heartMaterial) {
       this.heartMaterial.uniforms.uPixelRatio.value = target;
     }
   }
 
-  /** bloom 跟着主画布走，按降采样系数缩放（桌面 0.5x / 手机 0.35x） */
+  /** bloom 跟着主画布走，保持降采样分辨率（桌面 0.5×，手机 0.35×，低端 0.25×） */
   _syncBloomSize() {
     if (!this.bloom) return;
-    const size = this.renderer.getSize(this._sizeVec);
+    const size = this.renderer.getSize(TMP_SIZE);
     this.bloom.setSize(
       Math.max(1, Math.round(size.x * this._bloomScale)),
       Math.max(1, Math.round(size.y * this._bloomScale)),
@@ -4793,8 +4893,7 @@ class HoloTree {
   }
 
   resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const { width: w, height: h } = getViewportSize();
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
@@ -4807,9 +4906,12 @@ class HoloTree {
   }
 
   dispose() {
+    const canvas = this.renderer.domElement;
+    if (this._handleContextLost) canvas.removeEventListener('webglcontextlost', this._handleContextLost, false);
+    if (this._handleContextRestored) canvas.removeEventListener('webglcontextrestored', this._handleContextRestored, false);
     this.composer.dispose?.();
     this.renderer.dispose();
-    this.renderer.domElement.remove();
+    canvas.remove();
   }
 }
 
@@ -4819,15 +4921,16 @@ __exports["HoloTree"] = HoloTree;
 /**
  * 手部追踪封装：MediaPipe HandLandmarker + 摄像头。
  *
- * 加载策略（专治手机首次加载慢、吃内存）：
- * 1. 单飞（single-flight）+ IndexedDB 永久缓存：同一份 wasm/模型全生命周期绝不重复下载，
- *    二次打开 0 流量秒开；初始化完立刻 revokeObjectURL 释放内存。
- * 2. 智能选源：本地/国内自建优先同源 vendor；GitHub Pages/Netlify 等海外站点优先国内
- *    镜像（cdn.jsdmirror.com，实测提速 5~6 倍），超时或失败自动回退同源 vendor → 官方 CDN。
- * 3. 四路全并行：tasks-vision.js、wasm.js、wasm.bin、hand_landmarker.task 同步拉取，
- *    并流式回报下载百分比给 HUD。
- * 4. 移动端直走 CPU（WASM SIMD / XNNPACK）delegate，跳过 GPU delegate 建第二 WebGL
- *    上下文编译 Shader 造成的 4~10 秒冻结与显存争抢。
+ * 性能与加载策略：
+ * 1. 全链路单飞（single-flight）+ IndexedDB 永久缓存：彻底杜绝 8.3MB WASM 被重复下载 2~3 次，
+ *    实例化 HandLandmarker 后立刻 revokeObjectURL 释放内存。
+ * 2. 智能选源：海外静态托管（thtdh007.cn / github.io / netlify.app）优先走国内加速镜像
+ *    cdn.jsdmirror.com，四路并行下载；失败/超时自动回退同源 vendor/ → 官方 CDN；
+ *    本地/局域网/国内自建仍优先同源 vendor/。
+ * 3. 手机端直走 CPU（WASM SIMD/XNNPACK）delegate，跳过 GPU delegate 建第二 WebGL 上下文
+ *    导致的 4~10 秒主线程冻结、显存争抢与二次初始化。
+ * 4. 摄像头采集按端降载（手机 320×240、桌面 480×360），识别节流（手机 20/12fps、桌面 30/15fps），
+ *    不再调用会引发 iOS/macOS 顿挫的 applyConstraints，并修复双检测循环。
  */
 
 const MIRROR_MP = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
@@ -4841,135 +4944,164 @@ const CDN_WASM_BIN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.
 const CDN_MODEL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const BASE = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
-const HAS_VENDOR = typeof window === 'undefined' ? true : !window.__HOLO_NO_VENDOR__;
+const OVERSEAS_STATIC_RE = /(^|\.)(thtdh007\.cn|github\.io|netlify\.app)$/i;
 
-const LOCAL_MP = new URL('vendor/tasks-vision.js', BASE).href;
-const LOCAL_WASM_JS = new URL('vendor/mediapipe/wasm/vision_wasm_internal.js', BASE).href;
-const LOCAL_WASM_BIN = new URL('vendor/mediapipe/wasm/vision_wasm_internal.wasm', BASE).href;
-const LOCAL_MODEL = new URL('vendor/mediapipe/hand_landmarker.task', BASE).href;
-
-/** 判断当前站点是否属于国内访问较慢的海外静态托管 */
-function isOverseasStaticHost(hostname = '') {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'thtdh007.cn' ||
-    h.endsWith('.thtdh007.cn') ||
-    h.endsWith('.github.io') ||
-    h.endsWith('.netlify.app') ||
-    h.endsWith('.vercel.app') ||
-    h.endsWith('.pages.dev')
-  );
-}
-
-function isLocalHost(hostname = '') {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'localhost' ||
-    h === '127.0.0.1' ||
-    h === '[::1]' ||
-    /^192\.168\./.test(h) ||
-    /^10\./.test(h) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(h)
-  );
-}
-
-/** 按宿主环境决定候选下载顺序：本地只走本地，海外静态站优先镜像，其余优先同源再回退镜像 */
-function pickAssetUrls({ local, mirror, cdn, hostname, hasVendor = true }) {
-  if (!hasVendor) return [mirror, cdn];
-  if (isLocalHost(hostname)) return [local];
-  if (isOverseasStaticHost(hostname)) return [mirror, local, cdn];
-  return [local, mirror, cdn];
-}
-
-/** 极简 IndexedDB 封装：只存 ArrayBuffer，够用就行 */
 const IDB_NAME = 'holo-cache';
 const IDB_STORE = 'files';
 
+const CACHE_KEY = {
+  wasmJs: 'holo-vision-wasm-js-v1',
+  wasmBin: 'holo-vision-wasm-bin-v1',
+  model: 'holo-hand-model-v1',
+};
+
+// 估算字节权重，用于无 Content-Length 时也能算平稳百分比
+const EST_BYTES = {
+  wasmJs: 320_000,
+  wasmBin: 8_300_000,
+  model: 7_800_000,
+};
+
+/**
+ * 纯函数：根据当前域名和是否有本地 vendor 决定各资源的下载优先级链。
+ * - 海外静态托管（thtdh007.cn / github.io / netlify.app）：国内加速镜像 → 同源 vendor → 官方 CDN
+ * - 本地 / 局域网 / 国内自建：同源 vendor → 国内加速镜像 → 官方 CDN
+ * - 无 vendor 单文件版：国内加速镜像 → 官方 CDN
+ */
+function selectAssetSources({ hostname = '', hasVendor = true, baseHref = 'http://localhost/' } = {}) {
+  const preferMirror = OVERSEAS_STATIC_RE.test(hostname);
+  const local = hasVendor ? {
+    mp: new URL('vendor/tasks-vision.js', baseHref).href,
+    wasmJs: new URL('vendor/mediapipe/wasm/vision_wasm_internal.js', baseHref).href,
+    wasmBin: new URL('vendor/mediapipe/wasm/vision_wasm_internal.wasm', baseHref).href,
+    model: new URL('vendor/mediapipe/hand_landmarker.task', baseHref).href,
+  } : null;
+
+  const order = (localUrl, mirrorUrl, cdnUrl) => {
+    if (preferMirror) return localUrl ? [mirrorUrl, localUrl, cdnUrl] : [mirrorUrl, cdnUrl];
+    return localUrl ? [localUrl, mirrorUrl, cdnUrl] : [mirrorUrl, cdnUrl];
+  };
+
+  return {
+    preferMirror,
+    mp: order(local?.mp, MIRROR_MP, CDN_MP),
+    wasmJs: order(local?.wasmJs, MIRROR_WASM_JS, CDN_WASM_JS),
+    wasmBin: order(local?.wasmBin, MIRROR_WASM_BIN, CDN_WASM_BIN),
+    model: order(local?.model, MIRROR_MODEL, CDN_MODEL),
+  };
+}
+
+/** 根据设备/GPU 类型返回首选 delegate 顺序：手机与软件渲染直走 CPU，桌面硬解先试 GPU 再退回 CPU */
+function selectDelegates(opts = false) {
+  const mobile = typeof opts === 'object' ? !!opts.mobile : !!opts;
+  const isSoftware = typeof opts === 'object' ? !!opts.isSoftware : false;
+  return (mobile || isSoftware) ? ['CPU'] : ['GPU', 'CPU'];
+}
+
+function withTimeout(promise, ms, label = 'TIMEOUT') {
+  let timer = 0;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function idbOpen() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  return withTimeout(new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('NO_IDB')); return; }
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('IDB_BLOCKED'));
+    } catch (err) {
+      reject(err);
+    }
+  }), 2000, 'IDB_OPEN_TIMEOUT');
 }
 
 async function idbGet(key) {
   const db = await idbOpen();
   try {
-    return await new Promise((resolve, reject) => {
+    return await withTimeout(new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(key);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
-    });
+    }), 2000, 'IDB_GET_TIMEOUT');
   } finally { db.close(); }
 }
 
 async function idbPut(key, value) {
   const db = await idbOpen();
   try {
-    await new Promise((resolve, reject) => {
+    await withTimeout(new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
-    });
+    }), 3000, 'IDB_PUT_TIMEOUT');
   } finally { db.close(); }
 }
 
-/** 带首包超时与流式进度的单次拉取 */
-async function fetchWithProgress(url, { signal, connectTimeoutMs = 5000, onProgress } = {}) {
+function isAbortError(err) {
+  return !!err && (err.name === 'AbortError' || err.code === 20);
+}
+
+async function fetchArrayBuffer(url, { timeoutMs = 20000, signal, minBytes = 1024, onProgress } = {}) {
   const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => ctrl.abort(), connectTimeoutMs);
-
-  let res;
-  try {
-    res = await fetch(url, { cache: 'force-cache', signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
+  const onOuterAbort = () => ctrl.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) {
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      throw e;
+    }
+    signal.addEventListener('abort', onOuterAbort, { once: true });
   }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const timer = setTimeout(() => ctrl.abort(new Error('TIMEOUT')), timeoutMs);
 
-  const total = Number(res.headers.get('content-length') || 0);
-  if (!res.body || typeof res.body.getReader !== 'function') {
-    const buf = await res.arrayBuffer();
-    onProgress?.(buf.byteLength, buf.byteLength || total);
-    return buf;
-  }
-
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
   try {
+    const res = await fetch(url, { signal: ctrl.signal, cache: 'force-cache' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const totalHeader = Number(res.headers?.get?.('content-length') || 0);
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < minBytes) throw new Error(`TRUNCATED ${buf.byteLength}`);
+      onProgress?.(buf.byteLength, buf.byteLength);
+      return buf;
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
     while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => {});
-        throw new DOMException('Aborted', 'AbortError');
-      }
       const { done, value } = await reader.read();
       if (done) break;
       chunks.push(value);
       loaded += value.byteLength;
-      onProgress?.(loaded, total);
+      onProgress?.(loaded, totalHeader || loaded);
     }
-  } finally {
-    reader.releaseLock?.();
-  }
 
-  const out = new Uint8Array(loaded);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
+    if (loaded < minBytes) throw new Error(`TRUNCATED ${loaded}`);
+    const out = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    onProgress?.(loaded, loaded);
+    return out.buffer;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onOuterAbort);
   }
-  return out.buffer;
 }
 
 class HandTracker {
@@ -4977,169 +5109,209 @@ class HandTracker {
     video,
     onHand,
     onStatus = () => {},
-    onProgress = () => {},
     onFps = () => {},
     onCameraReady = () => {},
+    onProgress = () => {},
     mobile = false,
+    profile = null,
+    isSoftware = false,
   }) {
     this.video = video;
     this.onHand = onHand;
     this.onStatus = onStatus;
-    this.onProgress = onProgress;
     this.onFps = onFps;
     this.onCameraReady = onCameraReady;
-    this.mobile = mobile;
+    this.onProgress = onProgress;
+    this.mobile = !!mobile;
+    this.isSoftware = !!isSoftware;
+    this._camW = profile?.camWidth ?? (this.mobile ? 320 : 480);
+    this._camH = profile?.camHeight ?? (this.mobile ? 240 : 360);
 
     this.landmarker = null;
     this.stream = null;
     this.running = false;
-    this._loopToken = 0;       // 防止重复启动多条检测循环
+    this._loopActive = false;
     this._lastVideoTime = -1;
+    this._lastDetectTs = 0;
     this._lastFpsAt = 0;
-    // 识别帧率上限：MediaPipe 跑在主线程，手机 18fps / 桌面 30fps，手感无损且不抢渲染预算
-    this._activeFps = mobile ? 18 : 30;
-    this._idleFps = mobile ? 10 : 15;
-    this._fpsTarget = this._idleFps;
+    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 20 : 30);
+    this._fpsIdle = profile?.handFpsIdle ?? (this.mobile ? 12 : 15);
+    this._fpsTarget = this._fpsIdle;
     this._lastDetectAt = 0;
     this._frames = 0;
 
-    // 单飞资源缓存：warmup() 和 start() 共用同一份 Promise，绝不重复下载
+    // 全链路单飞表：key -> Promise<ArrayBuffer | Module>
     this._inflight = new Map();
-    this._mpPromise = null;
-    this._abortCtrl = null;
-    this._progressMap = new Map(); // assetId -> { loaded, total }
+    this._assetsPromise = null;
+    this._warmupCtrl = null;
+    this._lastPct = -1;
+    this._progressState = {
+      wasmJs: { loaded: 0, total: EST_BYTES.wasmJs },
+      wasmBin: { loaded: 0, total: EST_BYTES.wasmBin },
+      model: { loaded: 0, total: EST_BYTES.model },
+    };
   }
 
-  _urls(kind) {
+  _sources() {
+    const baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
     const hostname = typeof location !== 'undefined' ? location.hostname : '';
-    if (kind === 'mp') {
-      return pickAssetUrls({ local: LOCAL_MP, mirror: MIRROR_MP, cdn: CDN_MP, hostname, hasVendor: HAS_VENDOR });
-    }
-    if (kind === 'wasm-js') {
-      return pickAssetUrls({ local: LOCAL_WASM_JS, mirror: MIRROR_WASM_JS, cdn: CDN_WASM_JS, hostname, hasVendor: HAS_VENDOR });
-    }
-    if (kind === 'wasm-bin') {
-      return pickAssetUrls({ local: LOCAL_WASM_BIN, mirror: MIRROR_WASM_BIN, cdn: CDN_WASM_BIN, hostname, hasVendor: HAS_VENDOR });
-    }
-    return pickAssetUrls({ local: LOCAL_MODEL, mirror: MIRROR_MODEL, cdn: CDN_MODEL, hostname, hasVendor: HAS_VENDOR });
+    const hasVendor = typeof window === 'undefined' ? true : !window.__HOLO_NO_VENDOR__;
+    return selectAssetSources({ hostname, hasVendor, baseHref });
   }
 
-  _reportProgress(id, loaded, total) {
-    this._progressMap.set(id, { loaded, total });
+  _emitProgress(slot, loaded, total) {
+    const s = this._progressState[slot];
+    if (!s) return;
+    s.loaded = loaded;
+    if (total > 0) s.total = Math.max(total, loaded);
     let sumLoaded = 0;
     let sumTotal = 0;
-    for (const v of this._progressMap.values()) {
-      sumLoaded += v.loaded;
-      sumTotal += Math.max(v.total, v.loaded);
+    for (const k of Object.keys(this._progressState)) {
+      sumLoaded += this._progressState[k].loaded;
+      sumTotal += this._progressState[k].total;
     }
-    if (sumTotal > 0) {
-      const pct = Math.min(99, Math.round((sumLoaded / sumTotal) * 100));
-      this.onProgress(pct, sumLoaded, sumTotal);
+    const pct = Math.min(100, Math.max(0, Math.round((sumLoaded / Math.max(1, sumTotal)) * 100)));
+    if (pct !== this._lastPct) {
+      this._lastPct = pct;
+      this.onProgress(pct);
     }
   }
 
   /**
-   * 单飞 + IndexedDB 缓存拉取：
-   * - 命中 IDB：0 网络流量，毫秒返回
-   * - 未命中：按候选源顺序拉取一次，成功后异步落盘 IDB
+   * 单飞 + IndexedDB 永久缓存拉取二进制资源。
+   * 同一份资源无论 warmup 与 start 并发调用多少次，都只发一次网络请求。
    */
-  _fetchCached(cacheKey, kind, minBytes, fallbackSize) {
-    if (this._inflight.has(cacheKey)) return this._inflight.get(cacheKey);
+  _fetchCached({ slot, key, urls, minBytes, timeoutMs, signal }) {
+    const existing = this._inflight.get(key);
+    if (existing) return existing;
 
-    const p = (async () => {
+    const job = (async () => {
       try {
-        const cached = await idbGet(cacheKey);
+        const cached = await idbGet(key);
         if (cached && cached.byteLength >= minBytes) {
-          this._reportProgress(kind, cached.byteLength, cached.byteLength);
+          this._emitProgress(slot, cached.byteLength, cached.byteLength);
           return cached;
         }
       } catch (err) {
-        console.warn(`[hands] 读缓存 ${cacheKey} 失败：`, err);
+        console.warn(`[hands] 读 ${slot} 本地缓存失败：`, err);
       }
 
-      const urls = this._urls(kind);
-      const signal = this._abortCtrl?.signal;
       let lastErr = null;
-      this._reportProgress(kind, 0, fallbackSize);
-
-      for (let i = 0; i < urls.length; i++) {
-        const url = urls[i];
+      for (const url of urls) {
+        if (signal?.aborted) {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
         try {
-          const buf = await fetchWithProgress(url, {
+          const buf = await fetchArrayBuffer(url, {
+            timeoutMs,
             signal,
-            connectTimeoutMs: i === 0 && urls.length > 1 ? 4500 : 12000,
-            onProgress: (loaded, total) => {
-              this._reportProgress(kind, loaded, total || fallbackSize);
-            },
+            minBytes,
+            onProgress: (loaded, total) => this._emitProgress(slot, loaded, total),
           });
-          if (buf.byteLength < minBytes) throw new Error(`文件不完整 (${buf.byteLength}B)`);
-          this._reportProgress(kind, buf.byteLength, buf.byteLength);
-          // 异步落盘，不阻塞引擎初始化
-          idbPut(cacheKey, buf).catch((e) => console.warn(`[hands] 写缓存 ${cacheKey} 失败：`, e));
+          idbPut(key, buf).catch((e) => console.warn(`[hands] 写 ${slot} 缓存失败：`, e));
           return buf;
         } catch (err) {
-          if (err?.name === 'AbortError' && signal?.aborted) throw err;
+          if (isAbortError(err) && signal?.aborted) throw err;
           lastErr = err;
-          console.warn(`[hands] ${kind} 源 ${url} 失败，切下一个：`, err?.message || err);
+          console.warn(`[hands] 拉取 ${slot} 失败（${url}），切换下一个源：`, err?.message || err);
         }
       }
-      throw lastErr || new Error(`无法下载 ${kind}`);
+      throw lastErr || new Error(`LOAD_${slot}_FAILED`);
     })();
 
-    // 失败时清掉 in-flight，允许用户重试
-    const wrapped = p.catch((err) => {
-      this._inflight.delete(cacheKey);
-      throw err;
+    this._inflight.set(key, job);
+    // 失败或取消时清掉占位，允许后续真正启用摄像头时重新拉取
+    job.catch(() => {
+      if (this._inflight.get(key) === job) this._inflight.delete(key);
     });
-    this._inflight.set(cacheKey, wrapped);
-    return wrapped;
+    return job;
   }
 
-  _loadMediapipe() {
-    if (this._mpPromise) return this._mpPromise;
-    const urls = this._urls('mp');
-    this._mpPromise = (async () => {
+  _loadMediapipe(urls) {
+    const key = 'mp-module';
+    const existing = this._inflight.get(key);
+    if (existing) return existing;
+
+    const job = (async () => {
       let lastErr = null;
       for (const url of urls) {
         try {
           return await import(url);
         } catch (err) {
           lastErr = err;
-          console.warn(`[hands] import ${url} 失败，切下一个：`, err?.message || err);
+          console.warn(`[hands] 加载 tasks-vision 失败（${url}），尝试备用源：`, err?.message || err);
         }
       }
-      throw lastErr || new Error('tasks-vision 加载失败');
-    })().catch((err) => {
-      this._mpPromise = null;
-      throw err;
+      throw lastErr || new Error('LOAD_MP_FAILED');
+    })();
+
+    this._inflight.set(key, job);
+    job.catch(() => {
+      if (this._inflight.get(key) === job) this._inflight.delete(key);
     });
-    return this._mpPromise;
+    return job;
   }
 
-  async _createLandmarker() {
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
+  /** 四路全并行准备：tasks-vision 模块 + wasm.js + wasm.wasm + hand_landmarker.task */
+  _prepareAssets({ signal } = {}) {
+    if (this._assetsPromise) return this._assetsPromise;
+    const src = this._sources();
 
-    // 四路全并行：JS 模块 + WASM loader + WASM binary + 模型字节同时拉，彻底消灭串行等待
-    const [mp, wasmJsBuf, wasmBinBuf, modelBuf] = await Promise.all([
-      this._loadMediapipe(),
-      this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000),
-      this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000),
-      this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000),
-    ]);
+    const job = Promise.all([
+      this._loadMediapipe(src.mp),
+      this._fetchCached({
+        slot: 'wasmJs',
+        key: CACHE_KEY.wasmJs,
+        urls: src.wasmJs,
+        minBytes: 10_000,
+        timeoutMs: 12_000,
+        signal,
+      }),
+      this._fetchCached({
+        slot: 'wasmBin',
+        key: CACHE_KEY.wasmBin,
+        urls: src.wasmBin,
+        minBytes: 1_000_000,
+        timeoutMs: 25_000,
+        signal,
+      }),
+      this._fetchCached({
+        slot: 'model',
+        key: CACHE_KEY.model,
+        urls: src.model,
+        minBytes: 1_000_000,
+        timeoutMs: 25_000,
+        signal,
+      }),
+    ]).then(([mp, wasmJsBuf, wasmBinBuf, modelBuf]) => ({
+      mp,
+      wasmJsBuf,
+      wasmBinBuf,
+      modelBuf,
+    }));
 
-    this.onStatus('init-engine');
+    this._assetsPromise = job;
+    job.catch(() => {
+      if (this._assetsPromise === job) this._assetsPromise = null;
+    });
+    return job;
+  }
+
+  async _createLandmarker({ mp, wasmJsBuf, wasmBinBuf, modelBuf }) {
+    const { HandLandmarker } = mp;
     const wasmLoaderUrl = URL.createObjectURL(new Blob([wasmJsBuf], { type: 'text/javascript' }));
     const wasmBinaryUrl = URL.createObjectURL(new Blob([wasmBinBuf], { type: 'application/wasm' }));
+    const fileset = {
+      wasmLoaderPath: wasmLoaderUrl,
+      wasmBinaryPath: wasmBinaryUrl,
+    };
 
-    const fileset = { wasmLoaderPath: wasmLoaderUrl, wasmBinaryPath: wasmBinaryUrl };
-    const { HandLandmarker } = mp;
-
-    const make = (delegate, copyBuf = false) =>
+    const make = (delegate) =>
       HandLandmarker.createFromOptions(fileset, {
         baseOptions: {
-          modelAssetBuffer: new Uint8Array(copyBuf ? modelBuf.slice(0) : modelBuf),
+          modelAssetBuffer: new Uint8Array(modelBuf),
           delegate,
         },
         runningMode: 'VIDEO',
@@ -5150,22 +5322,61 @@ class HandTracker {
       });
 
     try {
-      // 手机端直走 CPU（WASM SIMD + XNNPACK）：避免建第二个 WebGL 上下文编译 Shader
-      // 导致的 4~10 秒主线程冻结、OOM 或失败后双倍初始化。
-      if (this.mobile) {
-        return await make('CPU', false);
+      const delegates = selectDelegates({ mobile: this.mobile, isSoftware: this.isSoftware });
+      let lastErr = null;
+      for (const d of delegates) {
+        try {
+          return await make(d);
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[hands] ${d} delegate 不可用：`, err?.message || err);
+        }
       }
-      try {
-        return await make('GPU', true);
-      } catch (err) {
-        console.warn('[hands] GPU 不可用，退回 CPU：', err);
-        return await make('CPU', false);
-      }
+      throw lastErr || new Error('LANDMARKER_INIT_FAILED');
     } finally {
-      // 引擎已实例化，立即释放临时 Blob URL 降低手机内存峰值
+      // 实例化完成后立即释放临时 Blob URL，避免手机额外占住十几 MB 内存
       URL.revokeObjectURL(wasmLoaderUrl);
       URL.revokeObjectURL(wasmBinaryUrl);
     }
+  }
+
+  /** 三级降级打开摄像头：兼容 iOS Safari、安卓 WebView/厂商浏览器、Windows/Linux 老 USB 摄像头 */
+  async _openCameraStream() {
+    const media = navigator.mediaDevices;
+    if (!media || typeof media.getUserMedia !== 'function') {
+      const err = new Error('NO_MEDIA_DEVICES');
+      err.name = 'InsecureContextError';
+      throw err;
+    }
+
+    const attempts = [
+      {
+        video: {
+          width: { ideal: this._camW },
+          height: { ideal: this._camH },
+          frameRate: { ideal: this._fpsActive, max: 30 },
+          facingMode: 'user',
+        },
+        audio: false,
+      },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let lastErr = null;
+    for (const constraints of attempts) {
+      try {
+        return await media.getUserMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        // 明确拒权或无设备直接抛出，不要重复弹授权框
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'NotFoundError')) {
+          throw err;
+        }
+        console.warn('[hands] 摄像头约束不兼容，降级重试：', err?.name || err);
+      }
+    }
+    throw lastErr;
   }
 
   async start() {
@@ -5175,39 +5386,32 @@ class HandTracker {
       throw err;
     }
 
-    // 点「启用摄像头」就确保预热没被取消
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
-
-    // 申请摄像头的同时提前把模型/wasm 下载也点起来，不白等用户点「允许」的几秒
-    this.warmup();
-
+    // —— 先开摄像头（快），同时并发准备模型（慢）——
     this.onStatus('requesting-camera');
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: this.mobile ? 320 : 480 },
-        height: { ideal: this.mobile ? 240 : 360 },
-        frameRate: { ideal: this.mobile ? 20 : 30, max: 30 },
-        facingMode: 'user',
-      },
-      audio: false,
-    });
+    this.stream = await this._openCameraStream();
 
+    // iOS Safari / 微信 X5 必须同时设置 inline + muted 属性，否则会弹系统全屏播放器
+    this.video.muted = true;
+    this.video.playsInline = true;
+    this.video.autoplay = true;
+    this.video.setAttribute('playsinline', 'true');
+    this.video.setAttribute('webkit-playsinline', 'true');
+    this.video.setAttribute('x5-playsinline', 'true');
     this.video.srcObject = this.stream;
     await this.video.play();
 
     this.running = true;
-    const token = ++this._loopToken;
-    this._tick(token);               // 只起一条检测循环（模型加载好后自动开始推理）
-    this.onCameraReady();            // 摄像头就绪：主场景先开，模型后台完成
-    this.onStatus('loading-model');
+    this._ensureLoop();
+    this.onCameraReady();
+    this.onStatus('camera-ready');
 
+    this.onStatus('loading-model');
     try {
-      this.landmarker = await this._createLandmarker();
+      // 若之前 warmup 被取消过，_assetsPromise 已清空，这里直接无 signal 重新拉
+      const assets = await this._prepareAssets();
+      this.landmarker = await this._createLandmarker(assets);
       this.onStatus('ready');
     } catch (modelErr) {
-      if (modelErr?.name === 'AbortError') return;
       console.warn('[hands] 手势模型加载失败，保留摄像头预览：', modelErr);
       this.landmarker = null;
       this.onStatus('model-failed');
@@ -5215,40 +5419,44 @@ class HandTracker {
   }
 
   /**
-   * 后台单飞预热：复用同一组 _inflight Promise，绝不发重复请求。
-   * 如果用户最后点「先不用，用手指玩」，调 cancelWarmup() 可立刻中止下载。
+   * 后台预热（可取消）：走同一套单飞 + IDB 缓存，绝不发 <link prefetch> 重复拉 WASM。
    */
   warmup() {
-    if (this._warmed) return;
     if (typeof location !== 'undefined' && (location.protocol === 'file:' || !window.isSecureContext)) return;
-    this._warmed = true;
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
-    this._loadMediapipe().catch(() => {});
-    this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000).catch(() => {});
-    this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000).catch(() => {});
-    this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000).catch(() => {});
+    if (this._assetsPromise) return;
+    this._warmupCtrl = new AbortController();
+    this._prepareAssets({ signal: this._warmupCtrl.signal }).catch((err) => {
+      if (!isAbortError(err)) console.warn('[hands] 预热失败（启用摄像头时会重试）：', err?.message || err);
+    });
   }
 
-  /** 用户明确选择「先不用摄像头」时中止后台下载，省手机流量和内存 */
+  /** 用户点「先不用，用手指玩」时立即中止后台预热，节省手机流量与内存 */
   cancelWarmup() {
-    this._warmed = false;
-    this._abortCtrl?.abort();
-    this._abortCtrl = null;
-    this._inflight.clear();
+    if (!this._warmupCtrl) return;
+    this._warmupCtrl.abort(new Error('USER_SKIPPED'));
+    this._warmupCtrl = null;
   }
 
-  /** 有手 → activeFps（手机 18 / 桌面 30）；手离开 2 秒 → idleFps（手机 10 / 桌面 15） */
+  /** 仅调软件检测节流频率，绝不调 track.applyConstraints（避免 iOS/macOS 顿挫） */
   setHandActive(active) {
-    this._fpsTarget = active ? this._activeFps : this._idleFps;
+    const target = active ? this._fpsActive : this._fpsIdle;
+    if (this._fpsTarget !== target) this._fpsTarget = target;
   }
 
-  _tick = (token) => {
-    if (!this.running || token !== this._loopToken) return;
+  _ensureLoop() {
+    if (this._loopActive) return;
+    this._loopActive = true;
+    this._tick();
+  }
+
+  _tick = () => {
+    if (!this.running) {
+      this._loopActive = false;
+      return;
+    }
 
     if (document.hidden || !this.landmarker) {
-      this._scheduleNext(token);
+      this._scheduleNext();
       return;
     }
 
@@ -5256,11 +5464,14 @@ class HandTracker {
     const nowMs = performance.now();
     const tooSoon = nowMs - (this._lastDetectAt || 0) < 1000 / this._fpsTarget - 1;
 
-    if (!tooSoon && v.readyState >= 2 && v.currentTime !== this._lastVideoTime) {
+    if (!tooSoon && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && v.currentTime !== this._lastVideoTime) {
       this._lastDetectAt = nowMs;
       this._lastVideoTime = v.currentTime;
       try {
-        const result = this.landmarker.detectForVideo(v, performance.now());
+        // 严格递增整数时间戳：防止 Firefox / Windows 定时器精度归整触发 MediaPipe 时间戳冲突
+        const ts = Math.max(this._lastDetectTs + 1, Math.round(performance.now()));
+        this._lastDetectTs = ts;
+        const result = this.landmarker.detectForVideo(v, ts);
         const lm = result?.landmarks?.[0] ?? null;
         this.onHand(lm);
 
@@ -5276,19 +5487,19 @@ class HandTracker {
       }
     }
 
-    this._scheduleNext(token);
+    this._scheduleNext();
   };
 
-  _scheduleNext(token) {
+  _scheduleNext() {
     const v = this.video;
-    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick(token));
-    else requestAnimationFrame(() => this._tick(token));
+    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick());
+    else requestAnimationFrame(() => this._tick());
   }
 
   stop() {
     this.running = false;
-    this._loopToken++;
-    this._abortCtrl?.abort();
+    this._loopActive = false;
+    this.cancelWarmup();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.landmarker?.close?.();
@@ -5296,9 +5507,8 @@ class HandTracker {
   }
 }
 
-__exports["isOverseasStaticHost"] = isOverseasStaticHost;
-__exports["isLocalHost"] = isLocalHost;
-__exports["pickAssetUrls"] = pickAssetUrls;
+__exports["selectAssetSources"] = selectAssetSources;
+__exports["selectDelegates"] = selectDelegates;
 __exports["HandTracker"] = HandTracker;
   };
   __defs["js/touch.js"] = function (__require, __exports) {
@@ -5336,7 +5546,7 @@ function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleTapMs = 
 
   function onPointerDown(e) {
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    canvas.setPointerCapture?.(e.pointerId);
+    try { canvas.setPointerCapture?.(e.pointerId); } catch {}
     rig.touch();
 
     if (pointers.size === 1) {
@@ -5413,11 +5623,18 @@ function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleTapMs = 
     }
   }
 
+  // iOS Safari 禁止双指手势触发系统缩放，避免抢走 3D 捏合缩放
+  function onSafariGesture(e) {
+    e.preventDefault();
+  }
+
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerUp);
   canvas.addEventListener('pointerleave', onPointerUp);
+  canvas.addEventListener('gesturestart', onSafariGesture, { passive: false });
+  canvas.addEventListener('gesturechange', onSafariGesture, { passive: false });
 
   return () => {
     canvas.removeEventListener('pointerdown', onPointerDown);
@@ -5425,6 +5642,8 @@ function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleTapMs = 
     canvas.removeEventListener('pointerup', onPointerUp);
     canvas.removeEventListener('pointercancel', onPointerUp);
     canvas.removeEventListener('pointerleave', onPointerUp);
+    canvas.removeEventListener('gesturestart', onSafariGesture);
+    canvas.removeEventListener('gesturechange', onSafariGesture);
   };
 }
 
@@ -5521,11 +5740,13 @@ class GyroControl {
   _onOrientation(e) {
     if (e.gamma == null && e.beta == null) return;
 
-    // 横屏时设备坐标轴会转 90°，gamma/beta 的角色要对调
-    const angle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
-    const landscape = Math.abs(angle) === 90;
-    const rawYaw = landscape ? (e.beta ?? 0) : (e.gamma ?? 0);
-    const rawPitch = landscape ? (e.gamma ?? 0) : (e.beta ?? 0);
+    // 横屏时设备坐标轴会转 90°/270°（iOS 常用 -90，Android Chrome 用 270）
+    const rawAngle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    const normAngle = ((rawAngle % 360) + 360) % 360;
+    const landscape = normAngle === 90 || normAngle === 270;
+    const dirSign = normAngle === 270 || normAngle === 180 ? -1 : 1;
+    const rawYaw = (landscape ? (e.beta ?? 0) : (e.gamma ?? 0)) * dirSign;
+    const rawPitch = (landscape ? (e.gamma ?? 0) : (e.beta ?? 0)) * dirSign;
 
     if (!this.neutral) {
       // 第一帧当"中立位"，用户不用刻意把手机摆正
@@ -5565,6 +5786,7 @@ const { UnrealBloomPass } = __require("vendor/three-addons/postprocessing/Unreal
 const { OutputPass } = __require("vendor/three-addons/postprocessing/OutputPass.js");
 
 const { INTRO_DURATION, easeInOutCubic, easeOutCubic, clamp01, progress, burstOffset, starPulse, frameCamera, fitDustRadius, dustTiltAt, DUST_TILT_TARGET, letterProgress, TEXT_LETTER_DELAY, TEXT_LETTER_DURATION } = __require("js/intro-math.js");
+const { getViewportSize } = __require("js/platform.js");
 
 const T = {
   gatherEnd: 3.2,
@@ -5589,6 +5811,7 @@ const VERT = /* glsl */ `
 
   uniform float uK;
   uniform float uSizeScale;
+  uniform float uMaxPointSize;
   uniform float uMix;
   uniform float uAlpha;
   uniform float uBright;
@@ -5599,13 +5822,20 @@ const VERT = /* glsl */ `
   varying float vAlpha;
 
   void main() {
+    if (uAlpha <= 0.002) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vColor = vec3(0.0);
+      return;
+    }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
 
-    // 外沿一圈加大加亮：让「圆环」在远处也能看清边界
+    // 外沿一圈加大加亮：让「圆环」在远处也能看清边界；限制上限防移动 GPU 爆散过绘掉帧
     float rim = smoothstep(0.82, 1.0, aRim) * uRim;
     float s = aSize * (1.0 + 1.5 * rim) * 0.0086 * uK / max(0.06, -mv.z);
-    gl_PointSize = clamp(s, 1.0, 110.0) * uSizeScale;
+    gl_PointSize = clamp(s * uSizeScale, 1.0, uMaxPointSize);
 
     vec3 gold = vec3(1.0, 0.79, 0.44);
     float tw = 0.88 + 0.12 * sin(uTime * 2.7 + aSeed * 43.0);
@@ -5627,10 +5857,19 @@ const FRAG = /* glsl */ `
 `;
 
 class IntroSequence {
-  constructor({ shape, cfg, renderer }) {
+  constructor({ shape, cfg, renderer, mobile = false, profile = null }) {
     this.cfg = cfg;
     this.renderer = renderer;
     this.shape = shape;
+    this.mobile = !!mobile;
+    this.profile = profile;
+    this._bloomScale = profile?.bloomScale ?? (this.mobile ? 0.35 : 0.5);
+    this._maxPointSize = profile?.maxPointSize ?? (this.mobile ? 56 : 110);
+    try {
+      const gl = renderer.getContext();
+      const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+      if (range && range[1] > 0) this._maxPointSize = Math.max(16, Math.min(this._maxPointSize, range[1]));
+    } catch {}
     this.time = 0;
     this.done = false;
     this.finished = false;   // true = 自然播到闪屏（不是用户点的跳过）
@@ -5760,6 +5999,7 @@ class IntroSequence {
     this.uniforms = {
       uK: { value: 900 },
       uSizeScale: { value: 1 },
+      uMaxPointSize: { value: this._maxPointSize },
       uMix: { value: 0 },
       uAlpha: { value: 1 },
       uBright: { value: 1 },
@@ -5921,7 +6161,8 @@ class IntroSequence {
 
   _refit() {
     const { height, floorY, baseRadius } = this.shape;
-    const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+    const { width: vw, height: vh } = getViewportSize();
+    const aspect = vw / Math.max(vh, 1);
     const cam = frameCamera({
       fov: 42,
       aspect,
@@ -5959,15 +6200,29 @@ class IntroSequence {
 
   _buildComposer() {
     const { width, height } = this.renderer.getSize(new THREE.Vector2());
-    this.composer = new EffectComposer(this.renderer);
+    const gl = this.renderer.getContext();
+    const isWebGL2 = this.renderer.capabilities?.isWebGL2;
+    const hasHalfFloatFBO = isWebGL2
+      ? Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+      : Boolean(gl.getExtension('EXT_color_buffer_half_float') && gl.getExtension('OES_texture_half_float'));
+    if (hasHalfFloatFBO) {
+      this.composer = new EffectComposer(this.renderer);
+    } else {
+      const pr = this.renderer.getPixelRatio();
+      const rt = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.round(width * pr)),
+        Math.max(1, Math.round(height * pr)),
+        { type: THREE.UnsignedByteType },
+      );
+      this.composer = new EffectComposer(this.renderer, rt);
+    }
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     const b = this.cfg.bloom;
-    // 开场同样走降采样 Bloom（桌面 0.5x / 手机 0.35x），把移动端 GPU 填充开销砍掉 75%~88%
-    this._bloomScale = this.count < 8000 ? 0.35 : 0.5;
     const bw = Math.max(1, Math.round(width * this._bloomScale));
     const bh = Math.max(1, Math.round(height * this._bloomScale));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(bw, bh), b.strength, b.radius, b.threshold);
+    if (this.profile?.bloomEnabled === false) this.bloom.enabled = false;
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
   }
@@ -6326,8 +6581,10 @@ class IntroSequence {
     const { width, height } = this.renderer.getSize(new THREE.Vector2());
     this.composer.setSize(width, height);
     if (this.bloom) {
-      const s = this._bloomScale || 0.5;
-      this.bloom.setSize(Math.max(1, Math.round(width * s)), Math.max(1, Math.round(height * s)));
+      this.bloom.setSize(
+        Math.max(1, Math.round(width * this._bloomScale)),
+        Math.max(1, Math.round(height * this._bloomScale)),
+      );
     }
   }
 
@@ -6360,13 +6617,15 @@ __exports["IntroSequence"] = IntroSequence;
   };
   __defs["js/perf.js"] = function (__require, __exports) {
 /**
- * 帧率稳控与自适应画质（纯逻辑，无 DOM / three.js 依赖，可单测）。
+ * 帧率稳控、自适应画质治理与实例矩阵直写工具（纯逻辑，无 DOM / three.js 依赖，可单测）。
  *
- * 解决两类真实卡顿：
- * 1. 60Hz 屏上用软件节拍器卡死 16.67ms，会和 VSync 拍频周期性丢帧（60↔30fps 抖动）；
- *    高刷屏（120/144Hz）缺少半周期容差，±0.5ms 抖动就会跳成 25ms（40fps）。
- * 2. WebGL 的 composer.render() 只是异步提交命令，手机 GPU 满载掉到 25fps 时 CPU 耗时
- *    仍只有 4ms；只看 renderCost 永远不会触发降画质，必须结合真实 FPS 一起判断。
+ * 解决三类实机卡顿：
+ * 1. 60Hz 屏软件卡死 16.67ms 周期会与原生 VSync 拍频丢帧（60↔30fps 抖动）；
+ *    高刷屏（120/144Hz）缺少半周期容差时，rAF ±0.5ms 抖动也会跳成 40fps。
+ * 2. WebGL composer.render() 只是异步提交命令，手机 GPU 满载掉到 25fps 时 CPU 耗时
+ *    可能只有 4ms；只看 renderCost 永远不降画质，必须结合真实 FPS 双信号判定。
+ * 3. 每帧对数千颗粒子调用 Object3D.updateMatrix()（Euler → Quaternion → compose）
+ *    存在大量三角与对象拷贝开销；仅绕 X/Y 旋转且等比缩放时可直接手写 4×4 矩阵。
  */
 
 const TARGET_FPS = 60;
@@ -6381,14 +6640,13 @@ class FramePacer {
     this._nextFrameAt = 0;
     this._lastRenderAt = 0;
 
-    // 用窗口计数 + 帧耗时平滑算 FPS：不会因单帧毛刺剧烈跳变
     this._emaFrameMs = this.interval;
     this._winStart = 0;
     this._winFrames = 0;
     this.fps = targetFps;
   }
 
-  /** 页面切后台回来或大卡顿后重置时钟，防止补帧跳变 */
+  /** 页面切后台回来或卡顿恢复时重置时钟，防止补帧跳变 */
   reset(now = 0) {
     this._lastRafAt = now;
     this._nextFrameAt = 0;
@@ -6399,8 +6657,8 @@ class FramePacer {
 
   /**
    * 判断本次 rAF 是否应该渲染。
-   * - ~60Hz 屏（rafGap >= 13.5ms）：全部放行，完全交给原生 VSync 锁 60fps，绝不软件丢帧。
-   * - ≥90Hz 高刷屏：按目标周期推进，带 0.45 * rafGap 容差，吸收 rAF 抖动不误丢帧。
+   * - ~60Hz 屏（rafGap >= 13.5ms）：全部放行，完全交给原生 VSync 稳锁 60fps，绝不软件丢帧。
+   * - ≥90Hz 高刷屏：按目标周期推进，带 0.45 * rafGap 半周期容差吸收抖动。
    *
    * @param {number} now 毫秒时间戳
    * @returns {{ render: boolean, dt: number, realGap: number }}
@@ -6414,7 +6672,6 @@ class FramePacer {
     }
     this._lastRafAt = now;
 
-    // 60Hz（及更低刷新率）：永远放行，避免与 VSync 拍频抖动
     const highRefresh = this.rafGap < 13.5;
 
     if (highRefresh) {
@@ -6437,7 +6694,7 @@ class FramePacer {
     const rawGapMs = this._lastRenderAt > 0 ? Math.max(1, now - this._lastRenderAt) : this.interval;
     this._lastRenderAt = now;
 
-    // 帧率统计：500ms 滑动窗口更新一次，兼顾实时与稳定
+    // 500ms 滑动窗口 + 帧耗时平滑算真实 FPS
     if (!this._winStart) this._winStart = now;
     this._winFrames++;
     if (rawGapMs < 200) {
@@ -6447,14 +6704,12 @@ class FramePacer {
     if (winSpan >= 500) {
       const winFps = (this._winFrames * 1000) / winSpan;
       const emaFps = 1000 / Math.max(this._emaFrameMs, 1);
-      // 取两者融合并封顶 targetFps+1，HUD 读数干净可信
       this.fps = Math.min(this.targetFps + 1, winFps * 0.65 + emaFps * 0.35);
       this._winStart = now;
       this._winFrames = 0;
     }
 
     const realGap = rawGapMs / 1000;
-    // 正常 60fps 节奏喂平滑 dt，避免 ±2ms rAF 抖动让粒子轻微抽动；真掉帧才按实际补齐
     const dt = Math.min(
       rawGapMs > this.interval * 1.45 ? realGap : this.interval / 1000,
       0.05,
@@ -6465,7 +6720,7 @@ class FramePacer {
 }
 
 /**
- * 自适应画质治理器：同时观察「真实 FPS」和「CPU 渲染提交耗时」。
+ * 双信号自适应画质治理器：同时观察真实 FPS 与 CPU 渲染提交耗时。
  * 优先逐级降 DPR；移动端若 DPR 已触底仍低于 48fps，再关 Bloom 兜底保流畅。
  */
 class QualityGovernor {
@@ -6497,7 +6752,6 @@ class QualityGovernor {
     if (this._elapsed < this.checkIntervalSec) return null;
     this._elapsed = 0;
 
-    // 真实 FPS 低于 53（GPU 或 CPU 瓶颈）或 CPU 提交超时，都算慢
     const isVerySlow = fps < 45 || renderCost > 16;
     const isSlow = fps < 53 || renderCost > 12.5;
     const isFast = fps >= 57.5 && renderCost < 8.5;
@@ -6523,7 +6777,6 @@ class QualityGovernor {
       this._fastRounds++;
       this._slowRounds = 0;
 
-      // 连续稳定才慢慢升回去，避免画质来回震荡
       if (this._fastRounds >= 5) {
         this._fastRounds = 0;
         if (!this.bloomEnabled) {
@@ -6543,10 +6796,332 @@ class QualityGovernor {
   }
 }
 
+/**
+ * 直接向 Float32Array 写入列主序 4×4 变换矩阵（Euler XYZ 且 rz = 0，等比缩放 s）。
+ * 与 THREE.Object3D(position, rotation(rx, ry, 0), scale(s, s, s)).updateMatrix() 数学等价。
+ */
+function writeMatrixXY(out, offset, px, py, pz, rx, ry, s) {
+  const cx = Math.cos(rx);
+  const sx = Math.sin(rx);
+  const cy = Math.cos(ry);
+  const sy = Math.sin(ry);
+
+  out[offset] = cy * s;
+  out[offset + 1] = sx * sy * s;
+  out[offset + 2] = -cx * sy * s;
+  out[offset + 3] = 0;
+
+  out[offset + 4] = 0;
+  out[offset + 5] = cx * s;
+  out[offset + 6] = sx * s;
+  out[offset + 7] = 0;
+
+  out[offset + 8] = sy * s;
+  out[offset + 9] = -sx * cy * s;
+  out[offset + 10] = cx * cy * s;
+  out[offset + 11] = 0;
+
+  out[offset + 12] = px;
+  out[offset + 13] = py;
+  out[offset + 14] = pz;
+  out[offset + 15] = 1;
+}
+
+__exports["writeMatrixXY"] = writeMatrixXY;
 __exports["FramePacer"] = FramePacer;
 __exports["QualityGovernor"] = QualityGovernor;
 __exports["TARGET_FPS"] = TARGET_FPS;
 __exports["FRAME_INTERVAL"] = FRAME_INTERVAL;
+  };
+  __defs["js/platform.js"] = function (__require, __exports) {
+/**
+ * 跨端系统检测与分级性能配置（纯函数，无 DOM 副作用，可单测）。
+ *
+ * 覆盖：
+ * - 苹果手机 / iPad（iOS / iPadOS，含桌面 UA 伪装的 iPad）
+ * - 安卓手机 / 平板（Chrome / 厂商浏览器 / 微信 / QQ / WebView，低中高端分档）
+ * - 电脑端（macOS / Windows / Linux，含触屏笔记本防误判、核显/软件渲染降档）
+ */
+
+/**
+ * 解析操作系统、浏览器、触控形态与硬件信号。
+ * @param {object} [env] 可注入测试环境，默认读取当前浏览器全局对象
+ */
+function detectPlatform(env) {
+  const nav = env?.navigator ?? (typeof navigator !== 'undefined' ? navigator : {});
+  const win = env?.window ?? (typeof window !== 'undefined' ? window : {});
+
+  const ua = String(nav.userAgent || '');
+  const platform = String(nav.platform || '');
+  const maxTouchPoints = Number(nav.maxTouchPoints || 0);
+  const cores = Number(nav.hardwareConcurrency || 0);
+  const memoryGB = Number(nav.deviceMemory || 0); // Safari/Firefox 为 0（不暴露）
+  const dpr = Number(win.devicePixelRatio || 1);
+  const width = Number(win.innerWidth || 1280);
+  const height = Number(win.innerHeight || 720);
+  const minSide = Math.min(width, height);
+  const maxSide = Math.max(width, height);
+
+  const matchMedia = typeof win.matchMedia === 'function' ? win.matchMedia.bind(win) : null;
+  const coarsePointer = env?.coarsePointer ?? Boolean(matchMedia?.('(pointer: coarse)')?.matches);
+  const finePointer = env?.finePointer ?? Boolean(matchMedia?.('(pointer: fine)')?.matches);
+  const hoverCapable = env?.hoverCapable ?? Boolean(matchMedia?.('(hover: hover)')?.matches);
+  const reducedMotion = env?.reducedMotion ?? Boolean(matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+
+  // --- 操作系统判定 ---
+  const isIPhoneOrIPod = /iPhone|iPod/i.test(ua);
+  const isIPadUA = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && maxTouchPoints > 1);
+  const isIOS = isIPhoneOrIPod || isIPadUA;
+  const isAndroid = /Android/i.test(ua);
+  const isMacOS = !isIOS && (/Mac OS X|Macintosh/i.test(ua) || /Mac/i.test(platform));
+  const isWindows = /Windows NT|Win32|Win64/i.test(ua) || /Win/i.test(platform);
+  const isLinux = !isAndroid && (/Linux|X11/i.test(ua) || /Linux/i.test(platform));
+
+  const os = isIOS ? 'ios'
+    : isAndroid ? 'android'
+      : isMacOS ? 'macos'
+        : isWindows ? 'windows'
+          : isLinux ? 'linux'
+            : 'other';
+
+  // --- 浏览器与内置 WebView 判定 ---
+  const isWeChat = /MicroMessenger/i.test(ua);
+  const isQQ = /\bQQ\/|MQQBrowser/i.test(ua);
+  const isInAppBrowser = isWeChat || isQQ || /Weibo|BytedanceWebview|AlipayClient|DingTalk|BaiduBoxApp/i.test(ua);
+  const isAndroidWebView = isAndroid && (/; wv\)/i.test(ua) || isInAppBrowser);
+  const isEdge = /EdgA|EdgiOS|Edg\//i.test(ua);
+  const isFirefox = /Firefox|FxiOS/i.test(ua);
+  const isChrome = !isEdge && /Chrome|CriOS/i.test(ua);
+  const isSafari = !isChrome && !isEdge && !isFirefox && /Safari/i.test(ua);
+
+  const browser = isWeChat ? 'wechat'
+    : isQQ ? 'qq'
+      : isAndroidWebView ? 'webview'
+        : isEdge ? 'edge'
+          : isFirefox ? 'firefox'
+            : isChrome ? 'chrome'
+              : isSafari ? 'safari'
+                : 'other';
+
+  // --- 设备形态判定：避免把 Windows 触屏笔记本误判成手机 ---
+  const isDesktopTouchLaptop = (isWindows || isMacOS || isLinux) && finePointer && hoverCapable;
+  const isTablet = isIPadUA || (isAndroid && !/Mobile/i.test(ua) && minSide >= 600);
+  const isPhone = isIPhoneOrIPod
+    || (isAndroid && !isTablet)
+    || (!isDesktopTouchLaptop && !isTablet && (coarsePointer || minSide < 720));
+  const isMobile = isPhone || isTablet;
+  const isTouchPrimary = isMobile || (coarsePointer && !finePointer);
+
+  // iOS/iPadOS 与移动端浏览器要求用户点击后才能调起摄像头
+  const needsCameraGesture = isMobile || isIOS || isInAppBrowser;
+
+  return {
+    os,
+    browser,
+    isIOS,
+    isAndroid,
+    isMacOS,
+    isWindows,
+    isLinux,
+    isPhone,
+    isTablet,
+    isMobile,
+    isDesktop: !isMobile,
+    isTouchPrimary,
+    isInAppBrowser,
+    isWeChat,
+    isAndroidWebView,
+    isSafari,
+    isFirefox,
+    needsCameraGesture,
+    reducedMotion,
+    cores,
+    memoryGB,
+    dpr,
+    width,
+    height,
+    minSide,
+    maxSide,
+  };
+}
+
+/**
+ * 检测 WebGL 渲染器字符串是否为软件渲染（llvmpipe / SwiftShader / Basic Render Driver 等）
+ * 或已知低端移动 GPU。
+ */
+function classifyGpuRenderer(rendererStr = '') {
+  const s = String(rendererStr || '');
+  const isSoftware = /SwiftShader|llvmpipe|softpipe|Software|Microsoft Basic Render|Google SwiftShader|Apple Software/i.test(s);
+  const isLowMobileGpu = /Mali-4\d\d|Mali-T\d\d\d|Mali-G3\d|Mali-G5[12]|Adreno\s*\(TM\)\s*[345]\d\d|Adreno\s*\(TM\)\s*61[0-9]|PowerVR\s*(GE|SGX)/i.test(s);
+  const isIntegratedDesktop = /Intel\(R\)\s*(HD|UHD)\s*Graphics|Mesa Intel/i.test(s);
+  return { isSoftware, isLowMobileGpu, isIntegratedDesktop };
+}
+
+/**
+ * 按平台与 GPU 能力输出 4 档运行配置：low / medium / high / ultra。
+ * 目标：所有系统稳住 60fps、不黑屏、不发热卡死。
+ */
+function buildPerformanceProfile(plat, gpuInfo = {}) {
+  const { isSoftware = false, isLowMobileGpu = false, isIntegratedDesktop = false } = gpuInfo;
+
+  let tier;
+  if (isSoftware) {
+    tier = 'low';
+  } else if (plat.isPhone) {
+    const lowAndroid = plat.isAndroid && (
+      isLowMobileGpu
+      || plat.isAndroidWebView
+      || (plat.memoryGB > 0 && plat.memoryGB <= 4)
+      || (plat.cores > 0 && plat.cores <= 4)
+    );
+    const olderIOS = plat.isIOS && (plat.minSide <= 375 && plat.dpr <= 2);
+    tier = (lowAndroid || olderIOS) ? 'low' : (plat.isIOS ? 'medium' : 'medium');
+  } else if (plat.isTablet) {
+    tier = (isLowMobileGpu || (plat.memoryGB > 0 && plat.memoryGB <= 4)) ? 'low' : 'medium';
+  } else {
+    // 电脑端（macOS / Windows / Linux）
+    if ((plat.cores > 0 && plat.cores <= 4) || (plat.memoryGB > 0 && plat.memoryGB <= 4) || isIntegratedDesktop) {
+      tier = 'medium';
+    } else if (plat.cores >= 8 && !plat.isFirefox) {
+      tier = 'ultra';
+    } else {
+      tier = 'high';
+    }
+  }
+
+  const presets = {
+    low: {
+      tier: 'low',
+      maxPixelRatio: plat.isMobile ? 1.0 : 1.25,
+      minPixelRatio: 0.6,
+      bloomEnabled: !isSoftware,
+      bloomScale: 0.25,
+      treeParticles: plat.isMobile ? 550 : 900,
+      snowCount: 160,
+      ribbonCount: 2400,
+      ornamentGifts: 2,
+      ornamentBows: 2,
+      ornamentDensity: 0.35,
+      introCount: 4000,
+      textCount: 4500,
+      vortexCount: 700,
+      defaultPhotos: 4,
+      useOctahedron: true,
+      useEnvMap: !isSoftware,
+      camWidth: 320,
+      camHeight: 240,
+      handFpsActive: 15,
+      handFpsIdle: 8,
+      maxPointSize: 48,
+    },
+    medium: {
+      tier: 'medium',
+      maxPixelRatio: plat.isMobile ? 1.25 : 1.5,
+      minPixelRatio: plat.isMobile ? 0.65 : 0.75,
+      bloomEnabled: true,
+      bloomScale: plat.isMobile ? 0.35 : 0.45,
+      treeParticles: plat.isMobile ? 800 : 1200,
+      snowCount: plat.isMobile ? 260 : 450,
+      ribbonCount: plat.isMobile ? 3500 : 6000,
+      ornamentGifts: plat.isMobile ? 3 : 4,
+      ornamentBows: 2,
+      ornamentDensity: plat.isMobile ? 0.45 : 0.75,
+      introCount: plat.isMobile ? 6000 : 11000,
+      textCount: plat.isMobile ? 6000 : 9500,
+      vortexCount: plat.isMobile ? 1000 : 1800,
+      defaultPhotos: 5,
+      useOctahedron: plat.isMobile,
+      useEnvMap: true,
+      camWidth: plat.isMobile ? 320 : 480,
+      camHeight: plat.isMobile ? 240 : 360,
+      handFpsActive: plat.isMobile ? 20 : 25,
+      handFpsIdle: plat.isMobile ? 10 : 12,
+      maxPointSize: plat.isMobile ? 56 : 80,
+    },
+    high: {
+      tier: 'high',
+      maxPixelRatio: 1.75,
+      minPixelRatio: 0.75,
+      bloomEnabled: true,
+      bloomScale: 0.5,
+      treeParticles: 1600,
+      snowCount: 700,
+      ribbonCount: 9000,
+      ornamentGifts: 5,
+      ornamentBows: 3,
+      ornamentDensity: 1.0,
+      introCount: 15000,
+      textCount: 12000,
+      vortexCount: 2400,
+      defaultPhotos: 6,
+      useOctahedron: false,
+      useEnvMap: true,
+      camWidth: 480,
+      camHeight: 360,
+      handFpsActive: 30,
+      handFpsIdle: 15,
+      maxPointSize: 96,
+    },
+    ultra: {
+      tier: 'ultra',
+      maxPixelRatio: 2.0,
+      minPixelRatio: 0.75,
+      bloomEnabled: true,
+      bloomScale: 0.5,
+      treeParticles: 1600,
+      snowCount: 700,
+      ribbonCount: 9000,
+      ornamentGifts: 5,
+      ornamentBows: 3,
+      ornamentDensity: 1.0,
+      introCount: 17000,
+      textCount: 14000,
+      vortexCount: 2600,
+      defaultPhotos: 6,
+      useOctahedron: false,
+      useEnvMap: true,
+      camWidth: 480,
+      camHeight: 360,
+      handFpsActive: 30,
+      handFpsIdle: 15,
+      maxPointSize: 110,
+    },
+  };
+
+  return presets[tier];
+}
+
+/**
+ * 归一化各操作系统/浏览器的滚轮与触控板缩放增量：
+ * - Firefox (Windows/Linux) deltaMode=1 (LINE) 数值只有 ±3，需按行高放大
+ * - macOS 触控板双指捏合（ctrlKey=true）数值小且密，放大后手感一致
+ * - 限制单次最大步进，防止 Windows 高速滚轮一滚飞出视口
+ */
+function normalizeWheelDelta({ deltaY = 0, deltaMode = 0, ctrlKey = false } = {}) {
+  let d = Number(deltaY) || 0;
+  if (deltaMode === 1) d *= 32;        // DOM_DELTA_LINE（Firefox）
+  else if (deltaMode === 2) d *= 400;  // DOM_DELTA_PAGE
+  if (ctrlKey) d *= 3.5;               // macOS / 笔记本触控板双指捏合
+  const scaled = d * 0.6;
+  return Math.max(-180, Math.min(180, scaled));
+}
+
+/**
+ * 获取当前真实视口宽高：优先 visualViewport（修复 iOS Safari / Android Chrome 地址栏伸缩裁切）。
+ */
+function getViewportSize(win = typeof window !== 'undefined' ? window : null) {
+  if (!win) return { width: 1280, height: 720 };
+  const vv = win.visualViewport;
+  const width = Math.max(1, Math.round((vv && vv.width) || win.innerWidth || 1280));
+  const height = Math.max(1, Math.round((vv && vv.height) || win.innerHeight || 720));
+  return { width, height };
+}
+
+__exports["detectPlatform"] = detectPlatform;
+__exports["classifyGpuRenderer"] = classifyGpuRenderer;
+__exports["buildPerformanceProfile"] = buildPerformanceProfile;
+__exports["normalizeWheelDelta"] = normalizeWheelDelta;
+__exports["getViewportSize"] = getViewportSize;
   };
   __defs["vendor/three.module.js"] = function (__require, __exports) {
 /**
@@ -61611,6 +62186,7 @@ const VERT = /* glsl */ `
   uniform float uFloorY;
   uniform float uBaseRadius;
   uniform float uPointScale;
+  uniform float uMaxPointSize;
   uniform float uReveal;       // 0→1 自下而上生长
   uniform vec3  uCamPos;
   uniform vec3  uCenter;
@@ -61627,8 +62203,19 @@ const VERT = /* glsl */ `
 
     float ang = phase * uTurns * ${TAU.toFixed(8)} + uTime * uRot;
 
-    // 半径跟着树的收分走，绝不写死绝对值
-    float baseR = uBaseRadius * pow(1.0 - t, ${TAPER_EXPONENT.toFixed(4)}) * ${RIBBON_RADIUS_FACTOR.toFixed(4)};
+    // 生长：按静态弧长 aPhase 一刀切，s > uReveal 的粒子完全隐藏并提前裁剪，省片元开销
+    float s = aPhase;
+    float hide = smoothstep(uReveal - 0.02, uReveal + 0.02, s);
+    if (hide > 0.995) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vColor = vec3(0.0);
+      return;
+    }
+
+    // 半径跟着树的收分走；max(1e-4, ...) 规避移动端 GLSL pow(0.0, y) 未定义 NaN
+    float baseR = uBaseRadius * pow(max(0.0001, 1.0 - t), ${TAPER_EXPONENT.toFixed(4)}) * ${RIBBON_RADIUS_FACTOR.toFixed(4)};
     float r = baseR * (1.0 + aBandR);
 
     // 终止在树顶下方 8% 处，避免顶部悬一个大环
@@ -61638,20 +62225,18 @@ const VERT = /* glsl */ `
 
     vec4 mv = modelViewMatrix * vec4(pos, 1.0);
     gl_Position = projectionMatrix * mv;
-    // 夹住下限：再小的点也要 1 像素，否则整条光带会"消失"
-    gl_PointSize = clamp(aSize * uPointScale / max(0.06, -mv.z), 1.0, 64.0);
+    // 夹住上下限：兼容各移动 GPU 与 Windows ANGLE 的 ALIASED_POINT_SIZE_RANGE
+    gl_PointSize = clamp(aSize * uPointScale / max(0.06, -mv.z), 1.0, uMaxPointSize);
 
-    // 转到树身背后时压暗 40%：拿"粒子相对树心"与"粒子朝向相机"点乘判断
+    // 转到树身背后时压暗 40%：安全归一化防 Android Mali/Adreno 零向量 NaN
     vec4 world = modelMatrix * vec4(pos, 1.0);
-    vec3 toCam = normalize(uCamPos - world.xyz);
-    vec3 fromCenter = normalize(world.xyz - uCenter);
+    vec3 toCamV = uCamPos - world.xyz;
+    vec3 fromCenterV = world.xyz - uCenter;
+    vec3 toCam = toCamV / max(length(toCamV), 0.0001);
+    vec3 fromCenter = fromCenterV / max(length(fromCenterV), 0.0001);
     float facing = dot(toCam, fromCenter);           // 近侧 >0，远侧 <0
     float depthFactor = mix(0.6, 1.0, smoothstep(-0.55, 0.35, facing));
 
-    // 生长：按静态弧长 aPhase 一刀切，s > uReveal 的粒子完全隐藏。
-    // 注意用 aPhase 而不是流动后的 phase —— 流动会让"刀口"在原地闪烁。
-    float s = aPhase;
-    float hide = smoothstep(uReveal - 0.02, uReveal + 0.02, s);
     // 生长前沿提亮：正在冒出来的那一段最亮，成形后回落到基态
     float growing = 1.0 - step(0.999, uReveal);
     float edge = exp(-pow((uReveal - s) / 0.05, 2.0)) * growing;
@@ -61668,6 +62253,7 @@ const FRAG = /* glsl */ `
   varying vec3  vColor;
 
   void main() {
+    if (vAlpha <= 0.002) discard;
     // 圆形点精灵，边缘柔化，做出"光的丝带"而不是硬边线条
     vec2 d = gl_PointCoord - vec2(0.5);
     float dist = length(d);
@@ -61693,6 +62279,7 @@ function createRibbon({
   baseRadius,
   colorA = 0xa8e6ff,
   colorB = 0xffffff,
+  maxPointSize = 64,
 } = {}) {
   const phase = new Float32Array(count);
   const bandR = new Float32Array(count);
@@ -61741,6 +62328,7 @@ function createRibbon({
     uFloorY: { value: floorY },
     uBaseRadius: { value: baseRadius },
     uPointScale: { value: 900 },
+    uMaxPointSize: { value: maxPointSize },
     uCamPos: { value: new THREE.Vector3() },
     uCenter: { value: new THREE.Vector3(0, floorY + height * 0.5, 0) },
     uColorA: { value: new THREE.Color(colorA) },
@@ -61773,13 +62361,14 @@ function createRibbon({
      * @param {number} reveal 0→1 生长进度
      * @param {boolean} frozen 生长期间冻结流动，刀口才不会原地闪
      */
-    update(dt, camera, pixelRatio = 1, opacity = 1, reveal = 1, frozen = false) {
+    update(dt, camera, pixelRatio = 1, opacity = 1, reveal = 1, frozen = false, viewHeight) {
       uniforms.uTime.value += dt;
       uniforms.uOpacity.value = opacity;
       uniforms.uReveal.value = reveal;
       uniforms.uFlow.value = frozen ? 0 : 0.25;
       uniforms.uCamPos.value.copy(camera.position);
-      uniforms.uPointScale.value = pointScale(window.innerHeight, pixelRatio, camera.fov);
+      const h = viewHeight || (typeof window !== 'undefined' ? (window.visualViewport?.height || window.innerHeight) : 720);
+      uniforms.uPointScale.value = pointScale(h, pixelRatio, camera.fov);
     },
   };
 }

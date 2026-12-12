@@ -1,15 +1,16 @@
 /**
  * 手部追踪封装：MediaPipe HandLandmarker + 摄像头。
  *
- * 加载策略（专治手机首次加载慢、吃内存）：
- * 1. 单飞（single-flight）+ IndexedDB 永久缓存：同一份 wasm/模型全生命周期绝不重复下载，
- *    二次打开 0 流量秒开；初始化完立刻 revokeObjectURL 释放内存。
- * 2. 智能选源：本地/国内自建优先同源 vendor；GitHub Pages/Netlify 等海外站点优先国内
- *    镜像（cdn.jsdmirror.com，实测提速 5~6 倍），超时或失败自动回退同源 vendor → 官方 CDN。
- * 3. 四路全并行：tasks-vision.js、wasm.js、wasm.bin、hand_landmarker.task 同步拉取，
- *    并流式回报下载百分比给 HUD。
- * 4. 移动端直走 CPU（WASM SIMD / XNNPACK）delegate，跳过 GPU delegate 建第二 WebGL
- *    上下文编译 Shader 造成的 4~10 秒冻结与显存争抢。
+ * 性能与加载策略：
+ * 1. 全链路单飞（single-flight）+ IndexedDB 永久缓存：彻底杜绝 8.3MB WASM 被重复下载 2~3 次，
+ *    实例化 HandLandmarker 后立刻 revokeObjectURL 释放内存。
+ * 2. 智能选源：海外静态托管（thtdh007.cn / github.io / netlify.app）优先走国内加速镜像
+ *    cdn.jsdmirror.com，四路并行下载；失败/超时自动回退同源 vendor/ → 官方 CDN；
+ *    本地/局域网/国内自建仍优先同源 vendor/。
+ * 3. 手机端直走 CPU（WASM SIMD/XNNPACK）delegate，跳过 GPU delegate 建第二 WebGL 上下文
+ *    导致的 4~10 秒主线程冻结、显存争抢与二次初始化。
+ * 4. 摄像头采集按端降载（手机 320×240、桌面 480×360），识别节流（手机 20/12fps、桌面 30/15fps），
+ *    不再调用会引发 iOS/macOS 顿挫的 applyConstraints，并修复双检测循环。
  */
 
 const MIRROR_MP = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
@@ -23,135 +24,164 @@ const CDN_WASM_BIN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.
 const CDN_MODEL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
-const BASE = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
-const HAS_VENDOR = typeof window === 'undefined' ? true : !window.__HOLO_NO_VENDOR__;
+const OVERSEAS_STATIC_RE = /(^|\.)(thtdh007\.cn|github\.io|netlify\.app)$/i;
 
-const LOCAL_MP = new URL('vendor/tasks-vision.js', BASE).href;
-const LOCAL_WASM_JS = new URL('vendor/mediapipe/wasm/vision_wasm_internal.js', BASE).href;
-const LOCAL_WASM_BIN = new URL('vendor/mediapipe/wasm/vision_wasm_internal.wasm', BASE).href;
-const LOCAL_MODEL = new URL('vendor/mediapipe/hand_landmarker.task', BASE).href;
-
-/** 判断当前站点是否属于国内访问较慢的海外静态托管 */
-export function isOverseasStaticHost(hostname = '') {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'thtdh007.cn' ||
-    h.endsWith('.thtdh007.cn') ||
-    h.endsWith('.github.io') ||
-    h.endsWith('.netlify.app') ||
-    h.endsWith('.vercel.app') ||
-    h.endsWith('.pages.dev')
-  );
-}
-
-export function isLocalHost(hostname = '') {
-  const h = String(hostname || '').toLowerCase();
-  return (
-    h === 'localhost' ||
-    h === '127.0.0.1' ||
-    h === '[::1]' ||
-    /^192\.168\./.test(h) ||
-    /^10\./.test(h) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(h)
-  );
-}
-
-/** 按宿主环境决定候选下载顺序：本地只走本地，海外静态站优先镜像，其余优先同源再回退镜像 */
-export function pickAssetUrls({ local, mirror, cdn, hostname, hasVendor = true }) {
-  if (!hasVendor) return [mirror, cdn];
-  if (isLocalHost(hostname)) return [local];
-  if (isOverseasStaticHost(hostname)) return [mirror, local, cdn];
-  return [local, mirror, cdn];
-}
-
-/** 极简 IndexedDB 封装：只存 ArrayBuffer，够用就行 */
 const IDB_NAME = 'holo-cache';
 const IDB_STORE = 'files';
 
+const CACHE_KEY = {
+  wasmJs: 'holo-vision-wasm-js-v1',
+  wasmBin: 'holo-vision-wasm-bin-v1',
+  model: 'holo-hand-model-v1',
+};
+
+// 估算字节权重，用于无 Content-Length 时也能算平稳百分比
+const EST_BYTES = {
+  wasmJs: 320_000,
+  wasmBin: 8_300_000,
+  model: 7_800_000,
+};
+
+/**
+ * 纯函数：根据当前域名和是否有本地 vendor 决定各资源的下载优先级链。
+ * - 海外静态托管（thtdh007.cn / github.io / netlify.app）：国内加速镜像 → 同源 vendor → 官方 CDN
+ * - 本地 / 局域网 / 国内自建：同源 vendor → 国内加速镜像 → 官方 CDN
+ * - 无 vendor 单文件版：国内加速镜像 → 官方 CDN
+ */
+export function selectAssetSources({ hostname = '', hasVendor = true, baseHref = 'http://localhost/' } = {}) {
+  const preferMirror = OVERSEAS_STATIC_RE.test(hostname);
+  const local = hasVendor ? {
+    mp: new URL('vendor/tasks-vision.js', baseHref).href,
+    wasmJs: new URL('vendor/mediapipe/wasm/vision_wasm_internal.js', baseHref).href,
+    wasmBin: new URL('vendor/mediapipe/wasm/vision_wasm_internal.wasm', baseHref).href,
+    model: new URL('vendor/mediapipe/hand_landmarker.task', baseHref).href,
+  } : null;
+
+  const order = (localUrl, mirrorUrl, cdnUrl) => {
+    if (preferMirror) return localUrl ? [mirrorUrl, localUrl, cdnUrl] : [mirrorUrl, cdnUrl];
+    return localUrl ? [localUrl, mirrorUrl, cdnUrl] : [mirrorUrl, cdnUrl];
+  };
+
+  return {
+    preferMirror,
+    mp: order(local?.mp, MIRROR_MP, CDN_MP),
+    wasmJs: order(local?.wasmJs, MIRROR_WASM_JS, CDN_WASM_JS),
+    wasmBin: order(local?.wasmBin, MIRROR_WASM_BIN, CDN_WASM_BIN),
+    model: order(local?.model, MIRROR_MODEL, CDN_MODEL),
+  };
+}
+
+/** 根据设备/GPU 类型返回首选 delegate 顺序：手机与软件渲染直走 CPU，桌面硬解先试 GPU 再退回 CPU */
+export function selectDelegates(opts = false) {
+  const mobile = typeof opts === 'object' ? !!opts.mobile : !!opts;
+  const isSoftware = typeof opts === 'object' ? !!opts.isSoftware : false;
+  return (mobile || isSoftware) ? ['CPU'] : ['GPU', 'CPU'];
+}
+
+function withTimeout(promise, ms, label = 'TIMEOUT') {
+  let timer = 0;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 function idbOpen() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  return withTimeout(new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') { reject(new Error('NO_IDB')); return; }
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(IDB_STORE)) req.result.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error('IDB_BLOCKED'));
+    } catch (err) {
+      reject(err);
+    }
+  }), 2000, 'IDB_OPEN_TIMEOUT');
 }
 
 async function idbGet(key) {
   const db = await idbOpen();
   try {
-    return await new Promise((resolve, reject) => {
+    return await withTimeout(new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(key);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
-    });
+    }), 2000, 'IDB_GET_TIMEOUT');
   } finally { db.close(); }
 }
 
 async function idbPut(key, value) {
   const db = await idbOpen();
   try {
-    await new Promise((resolve, reject) => {
+    await withTimeout(new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
-    });
+    }), 3000, 'IDB_PUT_TIMEOUT');
   } finally { db.close(); }
 }
 
-/** 带首包超时与流式进度的单次拉取 */
-async function fetchWithProgress(url, { signal, connectTimeoutMs = 5000, onProgress } = {}) {
+function isAbortError(err) {
+  return !!err && (err.name === 'AbortError' || err.code === 20);
+}
+
+async function fetchArrayBuffer(url, { timeoutMs = 20000, signal, minBytes = 1024, onProgress } = {}) {
   const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => ctrl.abort(), connectTimeoutMs);
-
-  let res;
-  try {
-    res = await fetch(url, { cache: 'force-cache', signal: ctrl.signal });
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
+  const onOuterAbort = () => ctrl.abort(signal.reason);
+  if (signal) {
+    if (signal.aborted) {
+      const e = new Error('Aborted');
+      e.name = 'AbortError';
+      throw e;
+    }
+    signal.addEventListener('abort', onOuterAbort, { once: true });
   }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const timer = setTimeout(() => ctrl.abort(new Error('TIMEOUT')), timeoutMs);
 
-  const total = Number(res.headers.get('content-length') || 0);
-  if (!res.body || typeof res.body.getReader !== 'function') {
-    const buf = await res.arrayBuffer();
-    onProgress?.(buf.byteLength, buf.byteLength || total);
-    return buf;
-  }
-
-  const reader = res.body.getReader();
-  const chunks = [];
-  let loaded = 0;
   try {
+    const res = await fetch(url, { signal: ctrl.signal, cache: 'force-cache' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const totalHeader = Number(res.headers?.get?.('content-length') || 0);
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < minBytes) throw new Error(`TRUNCATED ${buf.byteLength}`);
+      onProgress?.(buf.byteLength, buf.byteLength);
+      return buf;
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let loaded = 0;
     while (true) {
-      if (signal?.aborted) {
-        await reader.cancel().catch(() => {});
-        throw new DOMException('Aborted', 'AbortError');
-      }
       const { done, value } = await reader.read();
       if (done) break;
       chunks.push(value);
       loaded += value.byteLength;
-      onProgress?.(loaded, total);
+      onProgress?.(loaded, totalHeader || loaded);
     }
-  } finally {
-    reader.releaseLock?.();
-  }
 
-  const out = new Uint8Array(loaded);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
+    if (loaded < minBytes) throw new Error(`TRUNCATED ${loaded}`);
+    const out = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    onProgress?.(loaded, loaded);
+    return out.buffer;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onOuterAbort);
   }
-  return out.buffer;
 }
 
 export class HandTracker {
@@ -159,169 +189,209 @@ export class HandTracker {
     video,
     onHand,
     onStatus = () => {},
-    onProgress = () => {},
     onFps = () => {},
     onCameraReady = () => {},
+    onProgress = () => {},
     mobile = false,
+    profile = null,
+    isSoftware = false,
   }) {
     this.video = video;
     this.onHand = onHand;
     this.onStatus = onStatus;
-    this.onProgress = onProgress;
     this.onFps = onFps;
     this.onCameraReady = onCameraReady;
-    this.mobile = mobile;
+    this.onProgress = onProgress;
+    this.mobile = !!mobile;
+    this.isSoftware = !!isSoftware;
+    this._camW = profile?.camWidth ?? (this.mobile ? 320 : 480);
+    this._camH = profile?.camHeight ?? (this.mobile ? 240 : 360);
 
     this.landmarker = null;
     this.stream = null;
     this.running = false;
-    this._loopToken = 0;       // 防止重复启动多条检测循环
+    this._loopActive = false;
     this._lastVideoTime = -1;
+    this._lastDetectTs = 0;
     this._lastFpsAt = 0;
-    // 识别帧率上限：MediaPipe 跑在主线程，手机 18fps / 桌面 30fps，手感无损且不抢渲染预算
-    this._activeFps = mobile ? 18 : 30;
-    this._idleFps = mobile ? 10 : 15;
-    this._fpsTarget = this._idleFps;
+    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 20 : 30);
+    this._fpsIdle = profile?.handFpsIdle ?? (this.mobile ? 12 : 15);
+    this._fpsTarget = this._fpsIdle;
     this._lastDetectAt = 0;
     this._frames = 0;
 
-    // 单飞资源缓存：warmup() 和 start() 共用同一份 Promise，绝不重复下载
+    // 全链路单飞表：key -> Promise<ArrayBuffer | Module>
     this._inflight = new Map();
-    this._mpPromise = null;
-    this._abortCtrl = null;
-    this._progressMap = new Map(); // assetId -> { loaded, total }
+    this._assetsPromise = null;
+    this._warmupCtrl = null;
+    this._lastPct = -1;
+    this._progressState = {
+      wasmJs: { loaded: 0, total: EST_BYTES.wasmJs },
+      wasmBin: { loaded: 0, total: EST_BYTES.wasmBin },
+      model: { loaded: 0, total: EST_BYTES.model },
+    };
   }
 
-  _urls(kind) {
+  _sources() {
+    const baseHref = typeof document !== 'undefined' ? document.baseURI : 'http://localhost/';
     const hostname = typeof location !== 'undefined' ? location.hostname : '';
-    if (kind === 'mp') {
-      return pickAssetUrls({ local: LOCAL_MP, mirror: MIRROR_MP, cdn: CDN_MP, hostname, hasVendor: HAS_VENDOR });
-    }
-    if (kind === 'wasm-js') {
-      return pickAssetUrls({ local: LOCAL_WASM_JS, mirror: MIRROR_WASM_JS, cdn: CDN_WASM_JS, hostname, hasVendor: HAS_VENDOR });
-    }
-    if (kind === 'wasm-bin') {
-      return pickAssetUrls({ local: LOCAL_WASM_BIN, mirror: MIRROR_WASM_BIN, cdn: CDN_WASM_BIN, hostname, hasVendor: HAS_VENDOR });
-    }
-    return pickAssetUrls({ local: LOCAL_MODEL, mirror: MIRROR_MODEL, cdn: CDN_MODEL, hostname, hasVendor: HAS_VENDOR });
+    const hasVendor = typeof window === 'undefined' ? true : !window.__HOLO_NO_VENDOR__;
+    return selectAssetSources({ hostname, hasVendor, baseHref });
   }
 
-  _reportProgress(id, loaded, total) {
-    this._progressMap.set(id, { loaded, total });
+  _emitProgress(slot, loaded, total) {
+    const s = this._progressState[slot];
+    if (!s) return;
+    s.loaded = loaded;
+    if (total > 0) s.total = Math.max(total, loaded);
     let sumLoaded = 0;
     let sumTotal = 0;
-    for (const v of this._progressMap.values()) {
-      sumLoaded += v.loaded;
-      sumTotal += Math.max(v.total, v.loaded);
+    for (const k of Object.keys(this._progressState)) {
+      sumLoaded += this._progressState[k].loaded;
+      sumTotal += this._progressState[k].total;
     }
-    if (sumTotal > 0) {
-      const pct = Math.min(99, Math.round((sumLoaded / sumTotal) * 100));
-      this.onProgress(pct, sumLoaded, sumTotal);
+    const pct = Math.min(100, Math.max(0, Math.round((sumLoaded / Math.max(1, sumTotal)) * 100)));
+    if (pct !== this._lastPct) {
+      this._lastPct = pct;
+      this.onProgress(pct);
     }
   }
 
   /**
-   * 单飞 + IndexedDB 缓存拉取：
-   * - 命中 IDB：0 网络流量，毫秒返回
-   * - 未命中：按候选源顺序拉取一次，成功后异步落盘 IDB
+   * 单飞 + IndexedDB 永久缓存拉取二进制资源。
+   * 同一份资源无论 warmup 与 start 并发调用多少次，都只发一次网络请求。
    */
-  _fetchCached(cacheKey, kind, minBytes, fallbackSize) {
-    if (this._inflight.has(cacheKey)) return this._inflight.get(cacheKey);
+  _fetchCached({ slot, key, urls, minBytes, timeoutMs, signal }) {
+    const existing = this._inflight.get(key);
+    if (existing) return existing;
 
-    const p = (async () => {
+    const job = (async () => {
       try {
-        const cached = await idbGet(cacheKey);
+        const cached = await idbGet(key);
         if (cached && cached.byteLength >= minBytes) {
-          this._reportProgress(kind, cached.byteLength, cached.byteLength);
+          this._emitProgress(slot, cached.byteLength, cached.byteLength);
           return cached;
         }
       } catch (err) {
-        console.warn(`[hands] 读缓存 ${cacheKey} 失败：`, err);
+        console.warn(`[hands] 读 ${slot} 本地缓存失败：`, err);
       }
 
-      const urls = this._urls(kind);
-      const signal = this._abortCtrl?.signal;
       let lastErr = null;
-      this._reportProgress(kind, 0, fallbackSize);
-
-      for (let i = 0; i < urls.length; i++) {
-        const url = urls[i];
+      for (const url of urls) {
+        if (signal?.aborted) {
+          const e = new Error('Aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
         try {
-          const buf = await fetchWithProgress(url, {
+          const buf = await fetchArrayBuffer(url, {
+            timeoutMs,
             signal,
-            connectTimeoutMs: i === 0 && urls.length > 1 ? 4500 : 12000,
-            onProgress: (loaded, total) => {
-              this._reportProgress(kind, loaded, total || fallbackSize);
-            },
+            minBytes,
+            onProgress: (loaded, total) => this._emitProgress(slot, loaded, total),
           });
-          if (buf.byteLength < minBytes) throw new Error(`文件不完整 (${buf.byteLength}B)`);
-          this._reportProgress(kind, buf.byteLength, buf.byteLength);
-          // 异步落盘，不阻塞引擎初始化
-          idbPut(cacheKey, buf).catch((e) => console.warn(`[hands] 写缓存 ${cacheKey} 失败：`, e));
+          idbPut(key, buf).catch((e) => console.warn(`[hands] 写 ${slot} 缓存失败：`, e));
           return buf;
         } catch (err) {
-          if (err?.name === 'AbortError' && signal?.aborted) throw err;
+          if (isAbortError(err) && signal?.aborted) throw err;
           lastErr = err;
-          console.warn(`[hands] ${kind} 源 ${url} 失败，切下一个：`, err?.message || err);
+          console.warn(`[hands] 拉取 ${slot} 失败（${url}），切换下一个源：`, err?.message || err);
         }
       }
-      throw lastErr || new Error(`无法下载 ${kind}`);
+      throw lastErr || new Error(`LOAD_${slot}_FAILED`);
     })();
 
-    // 失败时清掉 in-flight，允许用户重试
-    const wrapped = p.catch((err) => {
-      this._inflight.delete(cacheKey);
-      throw err;
+    this._inflight.set(key, job);
+    // 失败或取消时清掉占位，允许后续真正启用摄像头时重新拉取
+    job.catch(() => {
+      if (this._inflight.get(key) === job) this._inflight.delete(key);
     });
-    this._inflight.set(cacheKey, wrapped);
-    return wrapped;
+    return job;
   }
 
-  _loadMediapipe() {
-    if (this._mpPromise) return this._mpPromise;
-    const urls = this._urls('mp');
-    this._mpPromise = (async () => {
+  _loadMediapipe(urls) {
+    const key = 'mp-module';
+    const existing = this._inflight.get(key);
+    if (existing) return existing;
+
+    const job = (async () => {
       let lastErr = null;
       for (const url of urls) {
         try {
           return await import(url);
         } catch (err) {
           lastErr = err;
-          console.warn(`[hands] import ${url} 失败，切下一个：`, err?.message || err);
+          console.warn(`[hands] 加载 tasks-vision 失败（${url}），尝试备用源：`, err?.message || err);
         }
       }
-      throw lastErr || new Error('tasks-vision 加载失败');
-    })().catch((err) => {
-      this._mpPromise = null;
-      throw err;
+      throw lastErr || new Error('LOAD_MP_FAILED');
+    })();
+
+    this._inflight.set(key, job);
+    job.catch(() => {
+      if (this._inflight.get(key) === job) this._inflight.delete(key);
     });
-    return this._mpPromise;
+    return job;
   }
 
-  async _createLandmarker() {
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
+  /** 四路全并行准备：tasks-vision 模块 + wasm.js + wasm.wasm + hand_landmarker.task */
+  _prepareAssets({ signal } = {}) {
+    if (this._assetsPromise) return this._assetsPromise;
+    const src = this._sources();
 
-    // 四路全并行：JS 模块 + WASM loader + WASM binary + 模型字节同时拉，彻底消灭串行等待
-    const [mp, wasmJsBuf, wasmBinBuf, modelBuf] = await Promise.all([
-      this._loadMediapipe(),
-      this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000),
-      this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000),
-      this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000),
-    ]);
+    const job = Promise.all([
+      this._loadMediapipe(src.mp),
+      this._fetchCached({
+        slot: 'wasmJs',
+        key: CACHE_KEY.wasmJs,
+        urls: src.wasmJs,
+        minBytes: 10_000,
+        timeoutMs: 12_000,
+        signal,
+      }),
+      this._fetchCached({
+        slot: 'wasmBin',
+        key: CACHE_KEY.wasmBin,
+        urls: src.wasmBin,
+        minBytes: 1_000_000,
+        timeoutMs: 25_000,
+        signal,
+      }),
+      this._fetchCached({
+        slot: 'model',
+        key: CACHE_KEY.model,
+        urls: src.model,
+        minBytes: 1_000_000,
+        timeoutMs: 25_000,
+        signal,
+      }),
+    ]).then(([mp, wasmJsBuf, wasmBinBuf, modelBuf]) => ({
+      mp,
+      wasmJsBuf,
+      wasmBinBuf,
+      modelBuf,
+    }));
 
-    this.onStatus('init-engine');
+    this._assetsPromise = job;
+    job.catch(() => {
+      if (this._assetsPromise === job) this._assetsPromise = null;
+    });
+    return job;
+  }
+
+  async _createLandmarker({ mp, wasmJsBuf, wasmBinBuf, modelBuf }) {
+    const { HandLandmarker } = mp;
     const wasmLoaderUrl = URL.createObjectURL(new Blob([wasmJsBuf], { type: 'text/javascript' }));
     const wasmBinaryUrl = URL.createObjectURL(new Blob([wasmBinBuf], { type: 'application/wasm' }));
+    const fileset = {
+      wasmLoaderPath: wasmLoaderUrl,
+      wasmBinaryPath: wasmBinaryUrl,
+    };
 
-    const fileset = { wasmLoaderPath: wasmLoaderUrl, wasmBinaryPath: wasmBinaryUrl };
-    const { HandLandmarker } = mp;
-
-    const make = (delegate, copyBuf = false) =>
+    const make = (delegate) =>
       HandLandmarker.createFromOptions(fileset, {
         baseOptions: {
-          modelAssetBuffer: new Uint8Array(copyBuf ? modelBuf.slice(0) : modelBuf),
+          modelAssetBuffer: new Uint8Array(modelBuf),
           delegate,
         },
         runningMode: 'VIDEO',
@@ -332,22 +402,61 @@ export class HandTracker {
       });
 
     try {
-      // 手机端直走 CPU（WASM SIMD + XNNPACK）：避免建第二个 WebGL 上下文编译 Shader
-      // 导致的 4~10 秒主线程冻结、OOM 或失败后双倍初始化。
-      if (this.mobile) {
-        return await make('CPU', false);
+      const delegates = selectDelegates({ mobile: this.mobile, isSoftware: this.isSoftware });
+      let lastErr = null;
+      for (const d of delegates) {
+        try {
+          return await make(d);
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[hands] ${d} delegate 不可用：`, err?.message || err);
+        }
       }
-      try {
-        return await make('GPU', true);
-      } catch (err) {
-        console.warn('[hands] GPU 不可用，退回 CPU：', err);
-        return await make('CPU', false);
-      }
+      throw lastErr || new Error('LANDMARKER_INIT_FAILED');
     } finally {
-      // 引擎已实例化，立即释放临时 Blob URL 降低手机内存峰值
+      // 实例化完成后立即释放临时 Blob URL，避免手机额外占住十几 MB 内存
       URL.revokeObjectURL(wasmLoaderUrl);
       URL.revokeObjectURL(wasmBinaryUrl);
     }
+  }
+
+  /** 三级降级打开摄像头：兼容 iOS Safari、安卓 WebView/厂商浏览器、Windows/Linux 老 USB 摄像头 */
+  async _openCameraStream() {
+    const media = navigator.mediaDevices;
+    if (!media || typeof media.getUserMedia !== 'function') {
+      const err = new Error('NO_MEDIA_DEVICES');
+      err.name = 'InsecureContextError';
+      throw err;
+    }
+
+    const attempts = [
+      {
+        video: {
+          width: { ideal: this._camW },
+          height: { ideal: this._camH },
+          frameRate: { ideal: this._fpsActive, max: 30 },
+          facingMode: 'user',
+        },
+        audio: false,
+      },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let lastErr = null;
+    for (const constraints of attempts) {
+      try {
+        return await media.getUserMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        // 明确拒权或无设备直接抛出，不要重复弹授权框
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError' || err.name === 'NotFoundError')) {
+          throw err;
+        }
+        console.warn('[hands] 摄像头约束不兼容，降级重试：', err?.name || err);
+      }
+    }
+    throw lastErr;
   }
 
   async start() {
@@ -357,39 +466,32 @@ export class HandTracker {
       throw err;
     }
 
-    // 点「启用摄像头」就确保预热没被取消
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
-
-    // 申请摄像头的同时提前把模型/wasm 下载也点起来，不白等用户点「允许」的几秒
-    this.warmup();
-
+    // —— 先开摄像头（快），同时并发准备模型（慢）——
     this.onStatus('requesting-camera');
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: this.mobile ? 320 : 480 },
-        height: { ideal: this.mobile ? 240 : 360 },
-        frameRate: { ideal: this.mobile ? 20 : 30, max: 30 },
-        facingMode: 'user',
-      },
-      audio: false,
-    });
+    this.stream = await this._openCameraStream();
 
+    // iOS Safari / 微信 X5 必须同时设置 inline + muted 属性，否则会弹系统全屏播放器
+    this.video.muted = true;
+    this.video.playsInline = true;
+    this.video.autoplay = true;
+    this.video.setAttribute('playsinline', 'true');
+    this.video.setAttribute('webkit-playsinline', 'true');
+    this.video.setAttribute('x5-playsinline', 'true');
     this.video.srcObject = this.stream;
     await this.video.play();
 
     this.running = true;
-    const token = ++this._loopToken;
-    this._tick(token);               // 只起一条检测循环（模型加载好后自动开始推理）
-    this.onCameraReady();            // 摄像头就绪：主场景先开，模型后台完成
-    this.onStatus('loading-model');
+    this._ensureLoop();
+    this.onCameraReady();
+    this.onStatus('camera-ready');
 
+    this.onStatus('loading-model');
     try {
-      this.landmarker = await this._createLandmarker();
+      // 若之前 warmup 被取消过，_assetsPromise 已清空，这里直接无 signal 重新拉
+      const assets = await this._prepareAssets();
+      this.landmarker = await this._createLandmarker(assets);
       this.onStatus('ready');
     } catch (modelErr) {
-      if (modelErr?.name === 'AbortError') return;
       console.warn('[hands] 手势模型加载失败，保留摄像头预览：', modelErr);
       this.landmarker = null;
       this.onStatus('model-failed');
@@ -397,40 +499,44 @@ export class HandTracker {
   }
 
   /**
-   * 后台单飞预热：复用同一组 _inflight Promise，绝不发重复请求。
-   * 如果用户最后点「先不用，用手指玩」，调 cancelWarmup() 可立刻中止下载。
+   * 后台预热（可取消）：走同一套单飞 + IDB 缓存，绝不发 <link prefetch> 重复拉 WASM。
    */
   warmup() {
-    if (this._warmed) return;
     if (typeof location !== 'undefined' && (location.protocol === 'file:' || !window.isSecureContext)) return;
-    this._warmed = true;
-    if (!this._abortCtrl || this._abortCtrl.signal.aborted) {
-      this._abortCtrl = new AbortController();
-    }
-    this._loadMediapipe().catch(() => {});
-    this._fetchCached('holo-vision-wasm-js-v1', 'wasm-js', 50_000, 205_000).catch(() => {});
-    this._fetchCached('holo-vision-wasm-bin-v1', 'wasm-bin', 1_000_000, 8_300_000).catch(() => {});
-    this._fetchCached('holo-hand-model-v1', 'model', 1_000_000, 7_800_000).catch(() => {});
+    if (this._assetsPromise) return;
+    this._warmupCtrl = new AbortController();
+    this._prepareAssets({ signal: this._warmupCtrl.signal }).catch((err) => {
+      if (!isAbortError(err)) console.warn('[hands] 预热失败（启用摄像头时会重试）：', err?.message || err);
+    });
   }
 
-  /** 用户明确选择「先不用摄像头」时中止后台下载，省手机流量和内存 */
+  /** 用户点「先不用，用手指玩」时立即中止后台预热，节省手机流量与内存 */
   cancelWarmup() {
-    this._warmed = false;
-    this._abortCtrl?.abort();
-    this._abortCtrl = null;
-    this._inflight.clear();
+    if (!this._warmupCtrl) return;
+    this._warmupCtrl.abort(new Error('USER_SKIPPED'));
+    this._warmupCtrl = null;
   }
 
-  /** 有手 → activeFps（手机 18 / 桌面 30）；手离开 2 秒 → idleFps（手机 10 / 桌面 15） */
+  /** 仅调软件检测节流频率，绝不调 track.applyConstraints（避免 iOS/macOS 顿挫） */
   setHandActive(active) {
-    this._fpsTarget = active ? this._activeFps : this._idleFps;
+    const target = active ? this._fpsActive : this._fpsIdle;
+    if (this._fpsTarget !== target) this._fpsTarget = target;
   }
 
-  _tick = (token) => {
-    if (!this.running || token !== this._loopToken) return;
+  _ensureLoop() {
+    if (this._loopActive) return;
+    this._loopActive = true;
+    this._tick();
+  }
+
+  _tick = () => {
+    if (!this.running) {
+      this._loopActive = false;
+      return;
+    }
 
     if (document.hidden || !this.landmarker) {
-      this._scheduleNext(token);
+      this._scheduleNext();
       return;
     }
 
@@ -438,11 +544,14 @@ export class HandTracker {
     const nowMs = performance.now();
     const tooSoon = nowMs - (this._lastDetectAt || 0) < 1000 / this._fpsTarget - 1;
 
-    if (!tooSoon && v.readyState >= 2 && v.currentTime !== this._lastVideoTime) {
+    if (!tooSoon && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && v.currentTime !== this._lastVideoTime) {
       this._lastDetectAt = nowMs;
       this._lastVideoTime = v.currentTime;
       try {
-        const result = this.landmarker.detectForVideo(v, performance.now());
+        // 严格递增整数时间戳：防止 Firefox / Windows 定时器精度归整触发 MediaPipe 时间戳冲突
+        const ts = Math.max(this._lastDetectTs + 1, Math.round(performance.now()));
+        this._lastDetectTs = ts;
+        const result = this.landmarker.detectForVideo(v, ts);
         const lm = result?.landmarks?.[0] ?? null;
         this.onHand(lm);
 
@@ -458,19 +567,19 @@ export class HandTracker {
       }
     }
 
-    this._scheduleNext(token);
+    this._scheduleNext();
   };
 
-  _scheduleNext(token) {
+  _scheduleNext() {
     const v = this.video;
-    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick(token));
-    else requestAnimationFrame(() => this._tick(token));
+    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick());
+    else requestAnimationFrame(() => this._tick());
   }
 
   stop() {
     this.running = false;
-    this._loopToken++;
-    this._abortCtrl?.abort();
+    this._loopActive = false;
+    this.cancelWarmup();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
     this.landmarker?.close?.();

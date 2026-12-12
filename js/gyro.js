@@ -88,11 +88,13 @@ export class GyroControl {
   _onOrientation(e) {
     if (e.gamma == null && e.beta == null) return;
 
-    // 横屏时设备坐标轴会转 90°，gamma/beta 的角色要对调
-    const angle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
-    const landscape = Math.abs(angle) === 90;
-    const rawYaw = landscape ? (e.beta ?? 0) : (e.gamma ?? 0);
-    const rawPitch = landscape ? (e.gamma ?? 0) : (e.beta ?? 0);
+    // 横屏时设备坐标轴会转 90°/270°（iOS 常用 -90，Android Chrome 用 270）
+    const rawAngle = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+    const normAngle = ((rawAngle % 360) + 360) % 360;
+    const landscape = normAngle === 90 || normAngle === 270;
+    const dirSign = normAngle === 270 || normAngle === 180 ? -1 : 1;
+    const rawYaw = (landscape ? (e.beta ?? 0) : (e.gamma ?? 0)) * dirSign;
+    const rawPitch = (landscape ? (e.gamma ?? 0) : (e.beta ?? 0)) * dirSign;
 
     if (!this.neutral) {
       // 第一帧当"中立位"，用户不用刻意把手机摆正

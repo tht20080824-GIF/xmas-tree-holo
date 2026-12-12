@@ -35,6 +35,7 @@ import {
   TEXT_LETTER_DELAY,
   TEXT_LETTER_DURATION,
 } from './intro-math.js';
+import { getViewportSize } from './platform.js';
 
 const T = {
   gatherEnd: 3.2,
@@ -59,6 +60,7 @@ const VERT = /* glsl */ `
 
   uniform float uK;
   uniform float uSizeScale;
+  uniform float uMaxPointSize;
   uniform float uMix;
   uniform float uAlpha;
   uniform float uBright;
@@ -69,13 +71,20 @@ const VERT = /* glsl */ `
   varying float vAlpha;
 
   void main() {
+    if (uAlpha <= 0.002) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vColor = vec3(0.0);
+      return;
+    }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
 
-    // 外沿一圈加大加亮：让「圆环」在远处也能看清边界
+    // 外沿一圈加大加亮：让「圆环」在远处也能看清边界；限制上限防移动 GPU 爆散过绘掉帧
     float rim = smoothstep(0.82, 1.0, aRim) * uRim;
     float s = aSize * (1.0 + 1.5 * rim) * 0.0086 * uK / max(0.06, -mv.z);
-    gl_PointSize = clamp(s, 1.0, 110.0) * uSizeScale;
+    gl_PointSize = clamp(s * uSizeScale, 1.0, uMaxPointSize);
 
     vec3 gold = vec3(1.0, 0.79, 0.44);
     float tw = 0.88 + 0.12 * sin(uTime * 2.7 + aSeed * 43.0);
@@ -97,10 +106,19 @@ const FRAG = /* glsl */ `
 `;
 
 export class IntroSequence {
-  constructor({ shape, cfg, renderer }) {
+  constructor({ shape, cfg, renderer, mobile = false, profile = null }) {
     this.cfg = cfg;
     this.renderer = renderer;
     this.shape = shape;
+    this.mobile = !!mobile;
+    this.profile = profile;
+    this._bloomScale = profile?.bloomScale ?? (this.mobile ? 0.35 : 0.5);
+    this._maxPointSize = profile?.maxPointSize ?? (this.mobile ? 56 : 110);
+    try {
+      const gl = renderer.getContext();
+      const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+      if (range && range[1] > 0) this._maxPointSize = Math.max(16, Math.min(this._maxPointSize, range[1]));
+    } catch {}
     this.time = 0;
     this.done = false;
     this.finished = false;   // true = 自然播到闪屏（不是用户点的跳过）
@@ -230,6 +248,7 @@ export class IntroSequence {
     this.uniforms = {
       uK: { value: 900 },
       uSizeScale: { value: 1 },
+      uMaxPointSize: { value: this._maxPointSize },
       uMix: { value: 0 },
       uAlpha: { value: 1 },
       uBright: { value: 1 },
@@ -391,7 +410,8 @@ export class IntroSequence {
 
   _refit() {
     const { height, floorY, baseRadius } = this.shape;
-    const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
+    const { width: vw, height: vh } = getViewportSize();
+    const aspect = vw / Math.max(vh, 1);
     const cam = frameCamera({
       fov: 42,
       aspect,
@@ -429,15 +449,29 @@ export class IntroSequence {
 
   _buildComposer() {
     const { width, height } = this.renderer.getSize(new THREE.Vector2());
-    this.composer = new EffectComposer(this.renderer);
+    const gl = this.renderer.getContext();
+    const isWebGL2 = this.renderer.capabilities?.isWebGL2;
+    const hasHalfFloatFBO = isWebGL2
+      ? Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+      : Boolean(gl.getExtension('EXT_color_buffer_half_float') && gl.getExtension('OES_texture_half_float'));
+    if (hasHalfFloatFBO) {
+      this.composer = new EffectComposer(this.renderer);
+    } else {
+      const pr = this.renderer.getPixelRatio();
+      const rt = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.round(width * pr)),
+        Math.max(1, Math.round(height * pr)),
+        { type: THREE.UnsignedByteType },
+      );
+      this.composer = new EffectComposer(this.renderer, rt);
+    }
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     const b = this.cfg.bloom;
-    // 开场同样走降采样 Bloom（桌面 0.5x / 手机 0.35x），把移动端 GPU 填充开销砍掉 75%~88%
-    this._bloomScale = this.count < 8000 ? 0.35 : 0.5;
     const bw = Math.max(1, Math.round(width * this._bloomScale));
     const bh = Math.max(1, Math.round(height * this._bloomScale));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(bw, bh), b.strength, b.radius, b.threshold);
+    if (this.profile?.bloomEnabled === false) this.bloom.enabled = false;
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
   }
@@ -796,8 +830,10 @@ export class IntroSequence {
     const { width, height } = this.renderer.getSize(new THREE.Vector2());
     this.composer.setSize(width, height);
     if (this.bloom) {
-      const s = this._bloomScale || 0.5;
-      this.bloom.setSize(Math.max(1, Math.round(width * s)), Math.max(1, Math.round(height * s)));
+      this.bloom.setSize(
+        Math.max(1, Math.round(width * this._bloomScale)),
+        Math.max(1, Math.round(height * this._bloomScale)),
+      );
     }
   }
 

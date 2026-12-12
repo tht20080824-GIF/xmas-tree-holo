@@ -1,11 +1,13 @@
 /**
- * 帧率稳控与自适应画质（纯逻辑，无 DOM / three.js 依赖，可单测）。
+ * 帧率稳控、自适应画质治理与实例矩阵直写工具（纯逻辑，无 DOM / three.js 依赖，可单测）。
  *
- * 解决两类真实卡顿：
- * 1. 60Hz 屏上用软件节拍器卡死 16.67ms，会和 VSync 拍频周期性丢帧（60↔30fps 抖动）；
- *    高刷屏（120/144Hz）缺少半周期容差，±0.5ms 抖动就会跳成 25ms（40fps）。
- * 2. WebGL 的 composer.render() 只是异步提交命令，手机 GPU 满载掉到 25fps 时 CPU 耗时
- *    仍只有 4ms；只看 renderCost 永远不会触发降画质，必须结合真实 FPS 一起判断。
+ * 解决三类实机卡顿：
+ * 1. 60Hz 屏软件卡死 16.67ms 周期会与原生 VSync 拍频丢帧（60↔30fps 抖动）；
+ *    高刷屏（120/144Hz）缺少半周期容差时，rAF ±0.5ms 抖动也会跳成 40fps。
+ * 2. WebGL composer.render() 只是异步提交命令，手机 GPU 满载掉到 25fps 时 CPU 耗时
+ *    可能只有 4ms；只看 renderCost 永远不降画质，必须结合真实 FPS 双信号判定。
+ * 3. 每帧对数千颗粒子调用 Object3D.updateMatrix()（Euler → Quaternion → compose）
+ *    存在大量三角与对象拷贝开销；仅绕 X/Y 旋转且等比缩放时可直接手写 4×4 矩阵。
  */
 
 export const TARGET_FPS = 60;
@@ -20,14 +22,13 @@ export class FramePacer {
     this._nextFrameAt = 0;
     this._lastRenderAt = 0;
 
-    // 用窗口计数 + 帧耗时平滑算 FPS：不会因单帧毛刺剧烈跳变
     this._emaFrameMs = this.interval;
     this._winStart = 0;
     this._winFrames = 0;
     this.fps = targetFps;
   }
 
-  /** 页面切后台回来或大卡顿后重置时钟，防止补帧跳变 */
+  /** 页面切后台回来或卡顿恢复时重置时钟，防止补帧跳变 */
   reset(now = 0) {
     this._lastRafAt = now;
     this._nextFrameAt = 0;
@@ -38,8 +39,8 @@ export class FramePacer {
 
   /**
    * 判断本次 rAF 是否应该渲染。
-   * - ~60Hz 屏（rafGap >= 13.5ms）：全部放行，完全交给原生 VSync 锁 60fps，绝不软件丢帧。
-   * - ≥90Hz 高刷屏：按目标周期推进，带 0.45 * rafGap 容差，吸收 rAF 抖动不误丢帧。
+   * - ~60Hz 屏（rafGap >= 13.5ms）：全部放行，完全交给原生 VSync 稳锁 60fps，绝不软件丢帧。
+   * - ≥90Hz 高刷屏：按目标周期推进，带 0.45 * rafGap 半周期容差吸收抖动。
    *
    * @param {number} now 毫秒时间戳
    * @returns {{ render: boolean, dt: number, realGap: number }}
@@ -53,7 +54,6 @@ export class FramePacer {
     }
     this._lastRafAt = now;
 
-    // 60Hz（及更低刷新率）：永远放行，避免与 VSync 拍频抖动
     const highRefresh = this.rafGap < 13.5;
 
     if (highRefresh) {
@@ -76,7 +76,7 @@ export class FramePacer {
     const rawGapMs = this._lastRenderAt > 0 ? Math.max(1, now - this._lastRenderAt) : this.interval;
     this._lastRenderAt = now;
 
-    // 帧率统计：500ms 滑动窗口更新一次，兼顾实时与稳定
+    // 500ms 滑动窗口 + 帧耗时平滑算真实 FPS
     if (!this._winStart) this._winStart = now;
     this._winFrames++;
     if (rawGapMs < 200) {
@@ -86,14 +86,12 @@ export class FramePacer {
     if (winSpan >= 500) {
       const winFps = (this._winFrames * 1000) / winSpan;
       const emaFps = 1000 / Math.max(this._emaFrameMs, 1);
-      // 取两者融合并封顶 targetFps+1，HUD 读数干净可信
       this.fps = Math.min(this.targetFps + 1, winFps * 0.65 + emaFps * 0.35);
       this._winStart = now;
       this._winFrames = 0;
     }
 
     const realGap = rawGapMs / 1000;
-    // 正常 60fps 节奏喂平滑 dt，避免 ±2ms rAF 抖动让粒子轻微抽动；真掉帧才按实际补齐
     const dt = Math.min(
       rawGapMs > this.interval * 1.45 ? realGap : this.interval / 1000,
       0.05,
@@ -104,7 +102,7 @@ export class FramePacer {
 }
 
 /**
- * 自适应画质治理器：同时观察「真实 FPS」和「CPU 渲染提交耗时」。
+ * 双信号自适应画质治理器：同时观察真实 FPS 与 CPU 渲染提交耗时。
  * 优先逐级降 DPR；移动端若 DPR 已触底仍低于 48fps，再关 Bloom 兜底保流畅。
  */
 export class QualityGovernor {
@@ -136,7 +134,6 @@ export class QualityGovernor {
     if (this._elapsed < this.checkIntervalSec) return null;
     this._elapsed = 0;
 
-    // 真实 FPS 低于 53（GPU 或 CPU 瓶颈）或 CPU 提交超时，都算慢
     const isVerySlow = fps < 45 || renderCost > 16;
     const isSlow = fps < 53 || renderCost > 12.5;
     const isFast = fps >= 57.5 && renderCost < 8.5;
@@ -162,7 +159,6 @@ export class QualityGovernor {
       this._fastRounds++;
       this._slowRounds = 0;
 
-      // 连续稳定才慢慢升回去，避免画质来回震荡
       if (this._fastRounds >= 5) {
         this._fastRounds = 0;
         if (!this.bloomEnabled) {
@@ -180,4 +176,35 @@ export class QualityGovernor {
 
     return changed ? { pr: this.pr, bloomEnabled: this.bloomEnabled, changed } : null;
   }
+}
+
+/**
+ * 直接向 Float32Array 写入列主序 4×4 变换矩阵（Euler XYZ 且 rz = 0，等比缩放 s）。
+ * 与 THREE.Object3D(position, rotation(rx, ry, 0), scale(s, s, s)).updateMatrix() 数学等价。
+ */
+export function writeMatrixXY(out, offset, px, py, pz, rx, ry, s) {
+  const cx = Math.cos(rx);
+  const sx = Math.sin(rx);
+  const cy = Math.cos(ry);
+  const sy = Math.sin(ry);
+
+  out[offset] = cy * s;
+  out[offset + 1] = sx * sy * s;
+  out[offset + 2] = -cx * sy * s;
+  out[offset + 3] = 0;
+
+  out[offset + 4] = 0;
+  out[offset + 5] = cx * s;
+  out[offset + 6] = sx * s;
+  out[offset + 7] = 0;
+
+  out[offset + 8] = sy * s;
+  out[offset + 9] = -sx * cy * s;
+  out[offset + 10] = cx * cy * s;
+  out[offset + 11] = 0;
+
+  out[offset + 12] = px;
+  out[offset + 13] = py;
+  out[offset + 14] = pz;
+  out[offset + 15] = 1;
 }

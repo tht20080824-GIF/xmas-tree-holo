@@ -36,6 +36,7 @@ const VERT = /* glsl */ `
   uniform float uFloorY;
   uniform float uBaseRadius;
   uniform float uPointScale;
+  uniform float uMaxPointSize;
   uniform float uReveal;       // 0→1 自下而上生长
   uniform vec3  uCamPos;
   uniform vec3  uCenter;
@@ -52,8 +53,19 @@ const VERT = /* glsl */ `
 
     float ang = phase * uTurns * ${TAU.toFixed(8)} + uTime * uRot;
 
-    // 半径跟着树的收分走，绝不写死绝对值
-    float baseR = uBaseRadius * pow(1.0 - t, ${TAPER_EXPONENT.toFixed(4)}) * ${RIBBON_RADIUS_FACTOR.toFixed(4)};
+    // 生长：按静态弧长 aPhase 一刀切，s > uReveal 的粒子完全隐藏并提前裁剪，省片元开销
+    float s = aPhase;
+    float hide = smoothstep(uReveal - 0.02, uReveal + 0.02, s);
+    if (hide > 0.995) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      vAlpha = 0.0;
+      vColor = vec3(0.0);
+      return;
+    }
+
+    // 半径跟着树的收分走；max(1e-4, ...) 规避移动端 GLSL pow(0.0, y) 未定义 NaN
+    float baseR = uBaseRadius * pow(max(0.0001, 1.0 - t), ${TAPER_EXPONENT.toFixed(4)}) * ${RIBBON_RADIUS_FACTOR.toFixed(4)};
     float r = baseR * (1.0 + aBandR);
 
     // 终止在树顶下方 8% 处，避免顶部悬一个大环
@@ -63,20 +75,18 @@ const VERT = /* glsl */ `
 
     vec4 mv = modelViewMatrix * vec4(pos, 1.0);
     gl_Position = projectionMatrix * mv;
-    // 夹住下限：再小的点也要 1 像素，否则整条光带会"消失"
-    gl_PointSize = clamp(aSize * uPointScale / max(0.06, -mv.z), 1.0, 64.0);
+    // 夹住上下限：兼容各移动 GPU 与 Windows ANGLE 的 ALIASED_POINT_SIZE_RANGE
+    gl_PointSize = clamp(aSize * uPointScale / max(0.06, -mv.z), 1.0, uMaxPointSize);
 
-    // 转到树身背后时压暗 40%：拿"粒子相对树心"与"粒子朝向相机"点乘判断
+    // 转到树身背后时压暗 40%：安全归一化防 Android Mali/Adreno 零向量 NaN
     vec4 world = modelMatrix * vec4(pos, 1.0);
-    vec3 toCam = normalize(uCamPos - world.xyz);
-    vec3 fromCenter = normalize(world.xyz - uCenter);
+    vec3 toCamV = uCamPos - world.xyz;
+    vec3 fromCenterV = world.xyz - uCenter;
+    vec3 toCam = toCamV / max(length(toCamV), 0.0001);
+    vec3 fromCenter = fromCenterV / max(length(fromCenterV), 0.0001);
     float facing = dot(toCam, fromCenter);           // 近侧 >0，远侧 <0
     float depthFactor = mix(0.6, 1.0, smoothstep(-0.55, 0.35, facing));
 
-    // 生长：按静态弧长 aPhase 一刀切，s > uReveal 的粒子完全隐藏。
-    // 注意用 aPhase 而不是流动后的 phase —— 流动会让"刀口"在原地闪烁。
-    float s = aPhase;
-    float hide = smoothstep(uReveal - 0.02, uReveal + 0.02, s);
     // 生长前沿提亮：正在冒出来的那一段最亮，成形后回落到基态
     float growing = 1.0 - step(0.999, uReveal);
     float edge = exp(-pow((uReveal - s) / 0.05, 2.0)) * growing;
@@ -93,6 +103,7 @@ const FRAG = /* glsl */ `
   varying vec3  vColor;
 
   void main() {
+    if (vAlpha <= 0.002) discard;
     // 圆形点精灵，边缘柔化，做出"光的丝带"而不是硬边线条
     vec2 d = gl_PointCoord - vec2(0.5);
     float dist = length(d);
@@ -118,6 +129,7 @@ export function createRibbon({
   baseRadius,
   colorA = 0xa8e6ff,
   colorB = 0xffffff,
+  maxPointSize = 64,
 } = {}) {
   const phase = new Float32Array(count);
   const bandR = new Float32Array(count);
@@ -166,6 +178,7 @@ export function createRibbon({
     uFloorY: { value: floorY },
     uBaseRadius: { value: baseRadius },
     uPointScale: { value: 900 },
+    uMaxPointSize: { value: maxPointSize },
     uCamPos: { value: new THREE.Vector3() },
     uCenter: { value: new THREE.Vector3(0, floorY + height * 0.5, 0) },
     uColorA: { value: new THREE.Color(colorA) },
@@ -198,13 +211,14 @@ export function createRibbon({
      * @param {number} reveal 0→1 生长进度
      * @param {boolean} frozen 生长期间冻结流动，刀口才不会原地闪
      */
-    update(dt, camera, pixelRatio = 1, opacity = 1, reveal = 1, frozen = false) {
+    update(dt, camera, pixelRatio = 1, opacity = 1, reveal = 1, frozen = false, viewHeight) {
       uniforms.uTime.value += dt;
       uniforms.uOpacity.value = opacity;
       uniforms.uReveal.value = reveal;
       uniforms.uFlow.value = frozen ? 0 : 0.25;
       uniforms.uCamPos.value.copy(camera.position);
-      uniforms.uPointScale.value = pointScale(window.innerHeight, pixelRatio, camera.fov);
+      const h = viewHeight || (typeof window !== 'undefined' ? (window.visualViewport?.height || window.innerHeight) : 720);
+      uniforms.uPointScale.value = pointScale(h, pixelRatio, camera.fov);
     },
   };
 }

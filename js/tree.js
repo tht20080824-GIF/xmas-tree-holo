@@ -35,36 +35,23 @@ import { ribbonRevealAt, ribbonPoint, RIBBON_TURNS } from './ribbon-math.js';
 import { giftShape, bowShape, placeShape } from './ornament-shapes.js';
 import { placeOrnaments, makeScatterPoint } from './ornament-math.js';
 import { MODE } from './gesture.js';
+import { writeMatrixXY } from './perf.js';
+import { classifyGpuRenderer, getViewportSize } from './platform.js';
 
 const TMP_OBJ = new THREE.Object3D();
 const TMP_COLOR = new THREE.Color();
-
-/**
- * 直接把 位置 + Euler(rx, ry, 0, 'XYZ') + 均匀缩放 s 写入 InstancedMesh 的 Float32Array。
- * 比每帧调数千次 Object3D.updateMatrix()（Euler→Quaternion→Matrix4）快 4~5 倍且零中间对象。
- */
-function writeMatrixXY(arr, offset, x, y, z, rx, ry, s) {
-  const cx = Math.cos(rx);
-  const sx = Math.sin(rx);
-  const cy = Math.cos(ry);
-  const sy = Math.sin(ry);
-  arr[offset] = cy * s;
-  arr[offset + 1] = sx * sy * s;
-  arr[offset + 2] = -cx * sy * s;
-  arr[offset + 3] = 0;
-  arr[offset + 4] = 0;
-  arr[offset + 5] = cx * s;
-  arr[offset + 6] = sx * s;
-  arr[offset + 7] = 0;
-  arr[offset + 8] = sy * s;
-  arr[offset + 9] = -sx * cy * s;
-  arr[offset + 10] = cx * cy * s;
-  arr[offset + 11] = 0;
-  arr[offset + 12] = x;
-  arr[offset + 13] = y;
-  arr[offset + 14] = z;
-  arr[offset + 15] = 1;
-}
+const TMP_SIZE = new THREE.Vector2();
+const TMP_DIR = new THREE.Vector3();
+const TMP_FOCUS_POS = new THREE.Vector3();
+const TMP_HOME_POS = new THREE.Vector3();
+const TMP_HOME_QUAT = new THREE.Quaternion();
+const TMP_RIGHT = new THREE.Vector3();
+const TMP_WORLD = new THREE.Vector3();
+const TMP_EDGE = new THREE.Vector3();
+const TMP_TO_CAM = new THREE.Vector3();
+const TMP_NORMAL = new THREE.Vector3();
+const TMP_QUAT = new THREE.Quaternion();
+const TMP_NDC_V3 = new THREE.Vector3();
 
 function radialTexture(inner, outer, size = 256) {
   const canvas = document.createElement('canvas');
@@ -158,32 +145,51 @@ function ornamentTexture(kind) {
   return tex;
 }
 
+/** 检测当前 WebGL 上下文是否支持半浮点 FBO，老安卓 WebView 不支持时退回 UnsignedByte 防黑屏 */
+function createSafeComposer(renderer, width, height) {
+  const gl = renderer.getContext();
+  const isWebGL2 = renderer.capabilities?.isWebGL2;
+  const hasHalfFloatFBO = isWebGL2
+    ? Boolean(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))
+    : Boolean(gl.getExtension('EXT_color_buffer_half_float') && gl.getExtension('OES_texture_half_float'));
+
+  if (hasHalfFloatFBO) return new EffectComposer(renderer);
+
+  const pr = renderer.getPixelRatio();
+  const rt = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width * pr)),
+    Math.max(1, Math.round(height * pr)),
+    { type: THREE.UnsignedByteType },
+  );
+  return new EffectComposer(renderer, rt);
+}
+
 export class HoloTree {
-  constructor(container, cfg = CONFIG, { mobile = cfg.particles.count < 1200 } = {}) {
+  constructor(container, cfg = CONFIG, {
+    mobile = false,
+    profile = null,
+    onContextLost = null,
+    onContextRestored = null,
+  } = {}) {
     this.cfg = cfg;
-    this.mobile = mobile;
+    this.mobile = !!mobile;
+    this.profile = profile;
+    this._bloomScale = profile?.bloomScale ?? (this.mobile ? 0.35 : 0.5);
+    this._minPr = profile?.minPixelRatio ?? (this.mobile ? 0.65 : 0.75);
+    this._onContextLost = onContextLost;
+    this._onContextRestored = onContextRestored;
+    this.contextLost = false;
+    this.gpuRenderer = '';
+    this.gpuInfo = { isSoftware: false, isLowMobileGpu: false, isIntegratedDesktop: false };
+    this.maxPointSize = profile?.maxPointSize ?? (this.mobile ? 56 : 96);
     this.container = container;
     this.mode = MODE.TREE;
     this.time = 0;
     this.textActive = false;
-    this._bloomEnabled = true;
-    this._bloomScale = mobile ? 0.35 : 0.5;
-    this._sizeVec = new THREE.Vector2();
 
-    // 相框交互 + 复用临时向量（避免每帧 new Vector3/Quaternion 触发 GC 抖动）
+    // 相框交互
     this.raycaster = new THREE.Raycaster();
     this._ndc = new THREE.Vector2();
-    this._pickRight = new THREE.Vector3();
-    this._pickWorld = new THREE.Vector3();
-    this._pickEdge = new THREE.Vector3();
-    this._pickToCam = new THREE.Vector3();
-    this._pickNormal = new THREE.Vector3();
-    this._pickNdc = new THREE.Vector3();
-    this._pickQuat = new THREE.Quaternion();
-    this._focusDir = new THREE.Vector3();
-    this._focusPos = new THREE.Vector3();
-    this._focusHomePos = new THREE.Vector3();
-    this._focusHomeQuat = new THREE.Quaternion();
     this.photos = [];
     this.hovered = null;
 
@@ -207,35 +213,74 @@ export class HoloTree {
   // ---------------------------------------------------------------- setup
 
   _initRenderer() {
-    // 主场景走 EffectComposer 离屏渲染目标，默认后缓冲的 MSAA 不生效反而占显存带宽；直接关闭。
+    const { width, height } = getViewportSize();
+    // 主链路走 EffectComposer 离屏合成，后缓冲 MSAA 既不生效又白占显存与带宽，直接关掉。
     this.renderer = new THREE.WebGLRenderer({
       antialias: false,
       powerPreference: 'high-performance',
+      failIfMajorPerformanceCaveat: false,
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.cfg.quality.maxPixelRatio));
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(width, height);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.container.appendChild(this.renderer.domElement);
+
+    // 探测真实 GPU 与硬件点精灵上限，避免低端/软件渲染器超限卡死
+    try {
+      const gl = this.renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      this.gpuRenderer = String(dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : (gl.getParameter(gl.RENDERER) || ''));
+      this.gpuInfo = classifyGpuRenderer(this.gpuRenderer);
+      const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+      if (range && range[1] > 0) {
+        this.maxPointSize = Math.max(16, Math.min(this.maxPointSize, range[1]));
+      }
+    } catch (err) {
+      console.warn('[tree] WebGL 能力探测跳过：', err);
+    }
+
+    // iOS Safari / Android 切后台或低内存会回收 WebGL 上下文：监听并优雅恢复，防永久黑屏
+    const canvas = this.renderer.domElement;
+    this._handleContextLost = (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this._onContextLost?.();
+    };
+    this._handleContextRestored = () => {
+      this.contextLost = false;
+      this.resize();
+      this._onContextRestored?.();
+    };
+    canvas.addEventListener('webglcontextlost', this._handleContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this._handleContextRestored, false);
   }
 
   _initScene() {
     const { camera: camCfg, palette } = this.cfg;
+    const { width, height } = getViewportSize();
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(palette.bg);
     this.scene.fog = new THREE.Fog(palette.bg, 52, 110);
 
-    this.camera = new THREE.PerspectiveCamera(camCfg.fov, window.innerWidth / window.innerHeight, 0.1, 200);
+    this.camera = new THREE.PerspectiveCamera(camCfg.fov, width / height, 0.1, 200);
     this.camera.position.set(0, 1.6, camCfg.baseDistance);
     this.camera.lookAt(0, 0.4, 0);
 
-    // 金属装饰球、金色相框要反射环境才好看
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    // 软件渲染器跳过 PMREM 立方体贴图烘焙（避免启动冻结数秒），改用更强环境光兜底
+    const wantEnv = (this.profile?.useEnvMap ?? true) && !this.gpuInfo.isSoftware;
+    if (wantEnv) {
+      try {
+        const pmrem = new THREE.PMREMGenerator(this.renderer);
+        this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+        pmrem.dispose();
+      } catch (err) {
+        console.warn('[tree] PMREM 环境贴图不可用，降级为纯光照：', err);
+      }
+    }
 
-    this.scene.add(new THREE.AmbientLight(0x8899aa, 0.55));
+    this.scene.add(new THREE.AmbientLight(0x8899aa, wantEnv ? 0.55 : 0.95));
 
     const key = new THREE.DirectionalLight(0xfff0d0, 2.1);
     key.position.set(9, 14, 8);
@@ -274,15 +319,15 @@ export class HoloTree {
     const { count } = this.cfg.particles;
     const { palette } = this.cfg;
 
-    // 移动端用 8 面八面体替代 20 面二十面体：屏幕只有几像素肉眼无差，但 PBR 三角形直接少 60%
-    const geometry = this.mobile
-      ? new THREE.OctahedronGeometry(0.085, 0)
+    // 移动端 / 低档 GPU 用 8 面八面体（PBR 三角形减少 80%），默认不透明恢复硬件 Early-Z
+    const useOcta = (this.profile?.useOctahedron ?? this.mobile) || this.gpuInfo.isSoftware || this.gpuInfo.isLowMobileGpu;
+    const geometry = useOcta
+      ? new THREE.OctahedronGeometry(0.088, 0)
       : new THREE.IcosahedronGeometry(0.085, 0);
     const material = new THREE.MeshStandardMaterial({
       metalness: 0.5,
       roughness: 0.35,
       envMapIntensity: 1.3,
-      // 默认不透明 + 开启深度写入，让 GPU Early-Z 生效；仅在文字态淡出时才临时切 transparent
       transparent: false,
       depthWrite: true,
       opacity: 1,
@@ -324,8 +369,8 @@ export class HoloTree {
   }
 
   _initTextPoints() {
-    // 文字用高密度粒子：移动端 6000 点在窄屏已足够密，减少变形/消散期上传与着色开销
-    const n = this.mobile ? 6000 : 14000;
+    // 文字用高密度粒子：按设备性能档位分配，移动端/低端机不掉帧
+    const n = this.profile?.textCount ?? (this.mobile ? 6000 : (this.cfg.particles.count >= 1500 ? 14000 : 9000));
     this.textKind = 'text';      // 'text' | 'heart'
     this.heartState = null;
     this._heartT = 0;
@@ -487,6 +532,7 @@ export class HoloTree {
         uMap: { value: radialTexture('rgba(255,246,220,1)', 'rgba(255,150,70,0.38)', 128) },
         uScale: { value: 600 },
         uPixelRatio: { value: this.renderer.getPixelRatio() },
+        uMaxPointSize: { value: this.maxPointSize },
       },
       vertexShader: `
         attribute vec3 aColor;
@@ -494,13 +540,21 @@ export class HoloTree {
         attribute float aSize;
         uniform float uScale;
         uniform float uPixelRatio;
+        uniform float uMaxPointSize;
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
+          if (aSize <= 0.0001 || aAlpha <= 0.002) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 0.0;
+            vAlpha = 0.0;
+            vColor = vec3(0.0);
+            return;
+          }
           vColor = aColor;
           vAlpha = aAlpha;
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = max(1.0, aSize * uPixelRatio * (uScale / -mv.z));
+          gl_PointSize = clamp(aSize * uPixelRatio * (uScale / max(0.15, -mv.z)), 1.0, uMaxPointSize);
           gl_Position = projectionMatrix * mv;
         }
       `,
@@ -509,7 +563,9 @@ export class HoloTree {
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
+          if (vAlpha <= 0.002) discard;
           vec4 tex = texture2D(uMap, gl_PointCoord);
+          if (tex.a <= 0.004) discard;
           gl_FragColor = vec4(vColor, tex.a * vAlpha);
         }
       `,
@@ -539,6 +595,7 @@ export class HoloTree {
       baseRadius: radius,
       colorA: this.cfg.ribbon.colorA,
       colorB: this.cfg.ribbon.colorB,
+      maxPointSize: this.maxPointSize,
     });
     this.treeRoot.add(this.ribbon.points);
 
@@ -635,10 +692,10 @@ export class HoloTree {
     const stiffness = this.mode === MODE.TREE ? 3.6 : 2.1;
     const k = 1 - Math.exp(-stiffness * dt);
     const rotRate = this.mode === MODE.TREE ? 0.15 : 0.9;
+    const matArr = this.ornamentMesh.instanceMatrix.array;
     const pos = this.ornamentPos;
     const seed = this.ornamentSeed;
     const size = this.ornamentSize;
-    const matArr = this.ornamentMesh.instanceMatrix.array;
 
     for (let i = 0; i < this.ornamentCount; i++) {
       const i3 = i * 3;
@@ -648,9 +705,9 @@ export class HoloTree {
       const px = (pos[i3] += (target[i3] - pos[i3]) * k);
       const py = (pos[i3 + 1] += (target[i3 + 1] - pos[i3 + 1]) * k + noise * 0.02);
       const pz = (pos[i3 + 2] += (target[i3 + 2] - pos[i3 + 2]) * k);
-      const sc = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd));
 
-      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * rotRate, sd * 3, sc);
+      const s = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd));
+      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * rotRate, sd * 3, s);
     }
     this.ornamentMesh.instanceMatrix.needsUpdate = true;
   }
@@ -900,9 +957,9 @@ export class HoloTree {
     const target = f.closing ? 0 : 1;
     f.t += (target - f.t) * (1 - Math.exp(-7 * dt));
 
-    const dir = this._focusDir.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    const dir = TMP_DIR.set(0, 0, -1).applyQuaternion(cam.quaternion);
     const dist = 4.6;
-    const focusPos = this._focusPos.copy(cam.position).addScaledVector(dir, dist);
+    const focusPos = TMP_FOCUS_POS.copy(cam.position).addScaledVector(dir, dist);
 
     // 让照片高约占画面 62%，手机竖屏也不会顶出边界
     const visH = 2 * dist * Math.tan((cam.fov * Math.PI / 180) / 2);
@@ -910,17 +967,19 @@ export class HoloTree {
 
     // 原位姿要每帧重算：树一直在转，旧的世界坐标会飘
     const home = node.userData.focusHome;
-    const homePos = this._focusHomePos;
-    const homeQuat = this._focusHomeQuat;
+    let homePos;
+    let homeQuat;
     let homeScale;
     if (home) {
       home.parent.updateMatrixWorld();
-      homePos.copy(home.local.position).applyMatrix4(home.parent.matrixWorld);
-      home.parent.getWorldQuaternion(homeQuat).multiply(home.local.quaternion);
+      homePos = TMP_HOME_POS.copy(home.local.position).applyMatrix4(home.parent.matrixWorld);
+      homeQuat = home.parent
+        .getWorldQuaternion(TMP_HOME_QUAT)
+        .multiply(home.local.quaternion);
       homeScale = home.local.scale.x;
     } else {
-      homePos.copy(focusPos);
-      homeQuat.copy(cam.quaternion);
+      homePos = TMP_HOME_POS.copy(focusPos);
+      homeQuat = TMP_HOME_QUAT.copy(cam.quaternion);
       homeScale = targetScale;
     }
 
@@ -966,13 +1025,12 @@ export class HoloTree {
     const H = window.innerHeight;
     const px = x01 * W;
     const py = y01 * H;
-    const right = this._pickRight.setFromMatrixColumn(this.camera.matrixWorld, 0);
-    const world = this._pickWorld;
-    const edge = this._pickEdge;
-    const toCam = this._pickToCam;
-    const normal = this._pickNormal;
-    const ndc = this._pickNdc;
-    const quat = this._pickQuat;
+    const right = TMP_RIGHT.setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const world = TMP_WORLD;
+    const edge = TMP_EDGE;
+    const toCam = TMP_TO_CAM;
+    const normal = TMP_NORMAL;
+    const quat = TMP_QUAT;
 
     let best = null;
     let bestScore = Infinity;
@@ -987,7 +1045,7 @@ export class HoloTree {
       normal.set(0, 0, 1).applyQuaternion(node.getWorldQuaternion(quat));
       if (normal.dot(toCam) < 0.15) continue;   // 背对镜头的不算
 
-      ndc.copy(world).project(this.camera);
+      const ndc = TMP_NDC_V3.copy(world).project(this.camera);
       if (ndc.z > 1) continue;
       const sx = (ndc.x * 0.5 + 0.5) * W;
       const sy = (-ndc.y * 0.5 + 0.5) * H;
@@ -1112,22 +1170,25 @@ export class HoloTree {
   }
 
   _initComposer() {
-    const size = this.renderer.getSize(this._sizeVec);
-    this.composer = new EffectComposer(this.renderer);
+    const size = this.renderer.getSize(TMP_SIZE);
+    this.composer = createSafeComposer(this.renderer, size.x, size.y);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     const { strength, radius, threshold } = this.cfg.quality.bloom;
-    // bloom 降采样算：桌面 0.5x，手机 0.35x（模糊本身对分辨率不敏感，可砍掉 75%~88% 填充开销）
+    // bloom 在降采样分辨率下算（桌面 0.5×，手机 0.35×，低端 0.25×），显著降低 GPU 像素填充压力
     const bw = Math.max(1, Math.round(size.x * this._bloomScale));
     const bh = Math.max(1, Math.round(size.y * this._bloomScale));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(bw, bh), strength, radius, threshold);
+    if (this.profile?.bloomEnabled === false || this.gpuInfo.isSoftware) {
+      this.bloom.enabled = false;
+    }
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
   }
 
-  /** 极端低端手机兜底：DPR 触底仍不流畅时可临时关掉 Bloom 直出 */
+  /** 动态开关 Bloom（移动端低帧率兜底） */
   setBloomEnabled(enabled) {
-    this._bloomEnabled = !!enabled;
+    if (this.bloom) this.bloom.enabled = !!enabled;
   }
 
   // ---------------------------------------------------------------- actions
@@ -1737,10 +1798,13 @@ export class HoloTree {
     }
 
     // 相机：绕树转由 treeRoot 承担，所以相机只沿 z 推拉，保持构图稳定
-    // 文字形态期间冻结机位，保证文字一直正对屏幕
+    // 文字形态期间冻结机位，并同步 rig.yaw 防止退出文字态瞬间跳角
     if (!this.textActive) {
       this.treeRoot.rotation.y = rig.yaw;
       this.treeRoot.rotation.x = rig.pitch;
+    } else if (rig) {
+      rig.yaw = this.treeRoot.rotation.y;
+      rig.yawTarget = this.treeRoot.rotation.y;
     }
     const zTo = this.cfg.camera.baseDistance * rig.distanceFactor;
     const yTo = 1.6 + rig.pitch * 4;
@@ -1767,31 +1831,30 @@ export class HoloTree {
       this.camera.lookAt(0, 0.4, 0);
     }
 
-    // 树身粒子在文字阶段淡出/淡入；完全透明时直接隐藏并跳过矩阵上传
+    // 树身粒子在文字阶段淡出/淡入；完全透明时隐藏跳过绘制与矩阵上传
     this._treeOpacity += (this._treeOpacityTarget - this._treeOpacity) * (1 - Math.exp(-7 * dt));
     const op = this._treeOpacity;
+    const treeVis = op >= 0.01;
+    this.particles.visible = treeVis;
     const pmat = this.particles.material;
     if (Math.abs(pmat.opacity - op) > 0.003) {
-      const needTransparent = op < 0.995;
-      if (pmat.transparent !== needTransparent) {
-        pmat.transparent = needTransparent;
-        pmat.depthWrite = !needTransparent;
+      const wantTransparent = op < 0.995;
+      if (pmat.transparent !== wantTransparent) {
+        pmat.transparent = wantTransparent;
+        pmat.depthWrite = !wantTransparent;
         pmat.needsUpdate = true;
       }
       pmat.opacity = op;
     }
-    this.particles.visible = op > 0.005;
-    if (this.particles.visible) this._updateParticles(dt, t);
+    this._updateParticles(dt, t);
     this._updateVortex(dt);
     if (this.textPhase === 'dissolve') this._updateDissolve(dt);
     else this._updateTextPoints(dt);
 
-    // 装饰球/照片：轻微上下浮动 + 缓慢自转（隐藏时跳过遍历）
-    if (this.decor.visible) {
-      this.decor.rotation.y += dt * 0.12;
-      for (const item of this.decor.children) {
-        item.position.y = item.userData.baseY + Math.sin(t * 0.8 + item.userData.phase) * 0.45;
-      }
+    // 装饰球/照片：轻微上下浮动 + 缓慢自转
+    this.decor.rotation.y += dt * 0.12;
+    for (const item of this.decor.children) {
+      item.position.y = item.userData.baseY + Math.sin(t * 0.8 + item.userData.phase) * 0.45;
     }
 
     // 星星呼吸
@@ -1815,11 +1878,12 @@ export class HoloTree {
     if (this._starFlash > 0.001) this._starFlash *= Math.exp(-2.2 * dt);
     else this._starFlash = 0;
 
-    // 光带：树形态下常亮；生长期间强制可见；完全透明时隐藏省去 9000 粒子绘制
+    // 光带：树形态下常亮；生长期间强制可见；完全透明时直接隐藏跳过绘制
     const ribbonTarget = Math.max(this.mode === MODE.TREE ? 1 : 0, this._ribbonGrowing ? 1 : 0);
     this._ribbonOpacity += (ribbonTarget - this._ribbonOpacity) * (1 - Math.exp(-4 * dt));
-    this.ribbon.points.visible = this._ribbonOpacity > 0.005;
-    if (this.ribbon.points.visible) {
+    const ribbonVis = this._ribbonOpacity >= 0.005 || this._ribbonGrowing;
+    this.ribbon.points.visible = ribbonVis;
+    if (ribbonVis) {
       this.ribbon.update(
         dt,
         this.camera,
@@ -1831,23 +1895,27 @@ export class HoloTree {
     }
     this._updateOrnaments(dt, this.time);
 
+    if (this.contextLost) {
+      this.lastRenderCost = 0;
+      return;
+    }
     const __t0 = performance.now();
-    if (this._bloomEnabled) this.composer.render();
-    else this.renderer.render(this.scene, this.camera);
-    // 渲染耗时：main 用它配合真实 FPS 一起做自适应降级
+    this.composer.render();
+    // 渲染耗时：main 用它区分「渲染慢」和「屏幕慢」，也是自适应降级的依据
     this.lastRenderCost = performance.now() - __t0;
   }
 
   _updateParticles(dt, t) {
+    if (!this.particles.visible) return;
     const count = this.cfg.particles.count;
     const target = this.mode === MODE.TREE ? this.treeTarget : this.scatterTarget;
     const stiffness = this.mode === MODE.TREE ? 3.6 : 2.1;
     const k = 1 - Math.exp(-stiffness * dt);
-    const scaleMul = this.textActive ? 0.32 : 1;
+    const textMul = this.textActive ? 0.32 : 1;
+    const matArr = this.particles.instanceMatrix.array;
     const pos = this.pos;
     const seed = this.seed;
     const size = this.size;
-    const matArr = this.particles.instanceMatrix.array;
 
     for (let i = 0; i < count; i++) {
       const i3 = i * 3;
@@ -1857,9 +1925,9 @@ export class HoloTree {
       const px = (pos[i3] += (target[i3] - pos[i3]) * k);
       const py = (pos[i3 + 1] += (target[i3 + 1] - pos[i3 + 1]) * k + noise * 0.02);
       const pz = (pos[i3 + 2] += (target[i3 + 2] - pos[i3 + 2]) * k);
-      const sc = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd)) * scaleMul;
 
-      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * 0.4, sd * 3, sc);
+      const s = size[i] * (0.85 + 0.22 * Math.sin(t * 2.2 + sd)) * textMul;
+      writeMatrixXY(matArr, i * 16, px, py, pz, sd * 6 + t * 0.4, sd * 3, s);
     }
     this.particles.instanceMatrix.needsUpdate = true;
   }
@@ -1903,23 +1971,25 @@ export class HoloTree {
     }
   }
 
-  /** 动态画质：按帧率需要调低/恢复像素比（保持 60fps 流畅） */
+  /** 动态画质：按帧率需要调低/恢复像素比（桌面下限 0.75，移动端下限 0.65/0.60） */
   setPixelRatio(pr) {
-    const target = Math.max(0.65, Math.min(window.devicePixelRatio || 1, pr));
+    const floor = this._minPr ?? (this.mobile ? 0.65 : 0.75);
+    const target = Math.max(floor, Math.min(window.devicePixelRatio || 1, pr));
     if (Math.abs(this.renderer.getPixelRatio() - target) < 0.02) return;
+    const { width, height } = getViewportSize();
     this.renderer.setPixelRatio(target);
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.composer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.setSize(width, height);
+    this.composer.setSize(width, height);
     this._syncBloomSize();
     if (this.heartMaterial) {
       this.heartMaterial.uniforms.uPixelRatio.value = target;
     }
   }
 
-  /** bloom 跟着主画布走，按降采样系数缩放（桌面 0.5x / 手机 0.35x） */
+  /** bloom 跟着主画布走，保持降采样分辨率（桌面 0.5×，手机 0.35×，低端 0.25×） */
   _syncBloomSize() {
     if (!this.bloom) return;
-    const size = this.renderer.getSize(this._sizeVec);
+    const size = this.renderer.getSize(TMP_SIZE);
     this.bloom.setSize(
       Math.max(1, Math.round(size.x * this._bloomScale)),
       Math.max(1, Math.round(size.y * this._bloomScale)),
@@ -1927,8 +1997,7 @@ export class HoloTree {
   }
 
   resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const { width: w, height: h } = getViewportSize();
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
@@ -1941,8 +2010,11 @@ export class HoloTree {
   }
 
   dispose() {
+    const canvas = this.renderer.domElement;
+    if (this._handleContextLost) canvas.removeEventListener('webglcontextlost', this._handleContextLost, false);
+    if (this._handleContextRestored) canvas.removeEventListener('webglcontextrestored', this._handleContextRestored, false);
     this.composer.dispose?.();
     this.renderer.dispose();
-    this.renderer.domElement.remove();
+    canvas.remove();
   }
 }

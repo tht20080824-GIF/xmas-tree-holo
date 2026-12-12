@@ -16,25 +16,25 @@ import { attachPointerControls } from './touch.js';
 import { GyroControl } from './gyro.js';
 import { IntroSequence } from './intro.js';
 import { FramePacer, QualityGovernor } from './perf.js';
+import { detectPlatform, buildPerformanceProfile, normalizeWheelDelta, getViewportSize } from './platform.js';
 
-// --- 手机/小屏：降粒子、降像素比、低分辨率 Bloom，先把 60fps 稳住 ---
-const isTouchDevice = window.matchMedia?.('(pointer: coarse)').matches || 'ontouchstart' in window;
-const isSmallScreen = Math.min(window.innerWidth, window.innerHeight) < 720;
-const isMobile = isTouchDevice || isSmallScreen;
+// --- 跨端平台识别（iOS / iPadOS / Android / macOS / Windows / Linux）与分级降载 ---
+const PLATFORM = detectPlatform();
+let PROFILE = buildPerformanceProfile(PLATFORM);
+const isTouchDevice = PLATFORM.isTouchPrimary;
+const isMobile = PLATFORM.isMobile;
 
-if (isMobile) {
-  CONFIG.particles.count = 800;         // 1600 → 800（配合八面体，PBR 三角形少 80%）
-  CONFIG.quality.snowCount = 260;
-  CONFIG.quality.maxPixelRatio = 1.25;  // 1.6² → 1.25²，像素填充率再降 39%
-  CONFIG.photos.defaultCount = 5;
-  CONFIG.ribbon.count = 3500;           // 390px 窄屏 3500 颗依然顺滑连续
-  CONFIG.ornaments.gifts = 3;
-  CONFIG.ornaments.bows = 2;
-  CONFIG.ornaments.density = 0.45;
-  CONFIG.intro.count = 6000;
-  CONFIG.intro.bloom = CONFIG.intro.mobileBloom;
-  CONFIG.vortex.count = 1000;
-}
+CONFIG.particles.count = PROFILE.treeParticles;
+CONFIG.quality.snowCount = PROFILE.snowCount;
+CONFIG.quality.maxPixelRatio = PROFILE.maxPixelRatio;
+CONFIG.photos.defaultCount = PROFILE.defaultPhotos;
+CONFIG.ribbon.count = PROFILE.ribbonCount;
+CONFIG.ornaments.gifts = PROFILE.ornamentGifts;
+CONFIG.ornaments.bows = PROFILE.ornamentBows;
+CONFIG.ornaments.density = PROFILE.ornamentDensity;
+CONFIG.intro.count = PROFILE.introCount;
+if (isMobile) CONFIG.intro.bloom = CONFIG.intro.mobileBloom;
+CONFIG.vortex.count = PROFILE.vortexCount;
 
 // ---------------------------------------------------------------- 全局错误兜底
 // 手机上出问题时，黑屏什么都看不出来。这里把错误直接画到加载层上，
@@ -107,7 +107,24 @@ const intentRec = new GestureIntent(CONFIG.intent);
 
 let tree = null;
 try {
-  tree = new HoloTree(els.app, CONFIG, { mobile: isMobile });
+  tree = new HoloTree(els.app, CONFIG, {
+    mobile: isMobile,
+    profile: PROFILE,
+    onContextLost: () => {
+      setTextIfChanged(els.status, '画面暂时挂起（系统回收显存），切回页面自动恢复…');
+    },
+    onContextRestored: () => {
+      pacer.reset(performance.now());
+      toast('画面已恢复');
+    },
+  });
+  // 拿到真实 WebGL GPU 信息后做二次校准（软件渲染 / 低端移动 GPU / 老核显即时降档）
+  if (tree.gpuInfo && (tree.gpuInfo.isSoftware || tree.gpuInfo.isLowMobileGpu || tree.gpuInfo.isIntegratedDesktop)) {
+    PROFILE = buildPerformanceProfile(PLATFORM, tree.gpuInfo);
+    CONFIG.intro.count = PROFILE.introCount;
+    tree.setPixelRatio(PROFILE.maxPixelRatio);
+    tree.setBloomEnabled(PROFILE.bloomEnabled);
+  }
 } catch (err) {
   console.error(err);
   els.loaderText.textContent = '这台设备的浏览器不支持 WebGL，换个浏览器或开硬件加速再试';
@@ -122,6 +139,7 @@ let intro = null;
 let introStarted = false;
 let introHoldStart = 0;
 let cameraSettled = false;
+let userSkippedCamera = false;
 
 function mountIntro() {
   intro = new IntroSequence({
@@ -132,6 +150,8 @@ function mountIntro() {
     },
     cfg: CONFIG.intro,
     renderer: tree.renderer,
+    mobile: isMobile,
+    profile: PROFILE,
   });
 
   const skip = document.createElement('button');
@@ -158,8 +178,8 @@ if (CONFIG.intro.enabled) {
 
 function startIntro() {
   if (!intro || introStarted) return;
-  // 只有未跳过摄像头时才在开场期间预热手势模型
-  if (!cameraSkipped) {
+  // 开场这十几秒用来预热手势模型（用户明确选择「先不用」时不再后台下模型）
+  if (!userSkippedCamera) {
     try { tracker.warmup(); } catch (e) { console.warn('[main] warmup 失败：', e); }
   }
   closeCaptionModal();
@@ -366,7 +386,7 @@ function onHand(landmarks) {
   } else {
     latestHand = null;
     if (!els.camPanel.classList.contains('hidden')) ctx.clearRect(0, 0, CW, CH);
-    // 手离开 2 秒就把识别降回待机帧率，省电降温
+    // 手离开 2 秒就把识别频率降回空闲档，省电降温
     if (lastHandTrackAt && performance.now() - lastHandTrackAt > 2000) {
       lastHandTrackAt = 0;
       tracker.setHandActive(false);
@@ -374,15 +394,13 @@ function onHand(landmarks) {
   }
 }
 
-let currentStatusCode = '';
-let lastProgressPct = -1;
+let modelLoading = false;
 
 function statusText(code) {
-  currentStatusCode = code;
+  modelLoading = code === 'loading-model' || code === 'loading-model-cdn';
   const map = {
     'loading-model': '加载手势模型 0% · 可先滑屏玩',
-    'init-engine': '初始化手势引擎…',
-    'loading-model-cdn': '切换加速源加载模型…',
+    'loading-model-cdn': '切换备用源加载模型… · 可先滑屏玩',
     'requesting-camera': '等待摄像头授权…',
     'camera-ready': '摄像头就绪 · 正在加载手势模型…',
     ready: '手势就绪 · 手放进画面里',
@@ -393,21 +411,24 @@ function statusText(code) {
     'gyro-off': '倾斜控制已关闭',
     'gyro-denied': '系统没给倾斜权限 · 手指拖拽也行',
   };
-  els.status.textContent = map[code] ?? code;
+  setTextIfChanged(els.status, map[code] ?? code);
 }
 
 const tracker = new HandTracker({
   video: els.video,
+  mobile: isMobile,
+  profile: PROFILE,
+  isSoftware: !!tree.gpuInfo?.isSoftware,
   onHand,
   onStatus: statusText,
   onProgress: (pct) => {
-    if (currentStatusCode !== 'loading-model' || pct === lastProgressPct) return;
-    lastProgressPct = pct;
-    els.status.textContent = `加载手势模型 ${pct}% · 可先滑屏玩`;
+    if (!modelLoading) return;
+    setTextIfChanged(els.status, pct >= 100
+      ? '手势模型已就绪，正在初始化…'
+      : `加载手势模型 ${pct}% · 可先滑屏玩`);
   },
   onCameraReady: () => { cameraSettled = true; removeGate(); },
   onFps: (v) => { fps = v; },
-  mobile: isMobile,
 });
 
 // ------------------------------------------------------------------ 触摸 / 鼠标兜底
@@ -439,7 +460,8 @@ attachPointerControls(canvasEl, rig, {
       closePhoto();
       return true;
     }
-    const node = tree.pickAt(cx / window.innerWidth, cy / window.innerHeight);
+    const vp = getViewportSize();
+    const node = tree.pickAt(cx / vp.width, cy / vp.height);
     if (node) {
       const idx = tree.photos.indexOf(node);
       showTapDebug(`${tag} → 命中 #${idx}（共 ${tree.photos.length} 张）`);
@@ -460,15 +482,17 @@ if (isTouchDevice && els.debugBtn) {
 canvasEl.addEventListener('wheel', (e) => {
   e.preventDefault();
   rig.touch();
-  rig.nudgeZoom(e.deltaY * 0.6);
+  rig.nudgeZoom(normalizeWheelDelta(e));
 }, { passive: false });
 
 // ------------------------------------------------------------------ 键盘
 
 window.addEventListener('keydown', (e) => {
-  // 在 HUD「文字」「生肖」输入框里打字时不要触发全局快捷键
-  const tag = e.target?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+  // 在输入框里打字时禁止触发全局快捷键（修复打 r/h/d/c/1/2/空格 误触）
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) {
+    return;
+  }
   const key = e.key.toLowerCase();
   if (key === 'h') document.body.classList.toggle('ui-hidden');
   if (key === 'd') setDebug(!debugOn);
@@ -689,30 +713,26 @@ function feedMorphGesture(out, now) {
 }
 
 
-// ---------------------------------------------------------------- 帧率控制
-// 目标：桌面与手机均稳在 60fps，消除 60Hz 拍频丢帧与高刷屏抖动。
-// 60Hz 屏直通原生 VSync；≥90Hz 屏由 FramePacer 带容差稳锁 60fps；
-// QualityGovernor 同时监控真实 FPS + 渲染提交耗时，GPU 或 CPU 慢都能及时降画质保流畅。
-const BASE_PR = Math.min(window.devicePixelRatio || 1, CONFIG.quality.maxPixelRatio);
+// ---------------------------------------------------------------- 帧率稳控与自适应画质
+const BASE_PR = Math.min(window.devicePixelRatio || 1, PROFILE.maxPixelRatio);
 const pacer = new FramePacer({ targetFps: 60 });
 const governor = new QualityGovernor({
   basePr: BASE_PR,
-  minPr: isMobile ? 0.65 : 0.75,
-  mobile: isMobile,
-  checkIntervalSec: 1.0,
+  minPr: PROFILE.minPixelRatio,
+  mobile: isMobile || !!tree.gpuInfo?.isSoftware,
 });
+governor.bloomEnabled = PROFILE.bloomEnabled;
+
 let renderCost = 0;
 let lastFpsHudAt = 0;
-let lastPickAt = 0;
-let lastHudGestureAt = 0;
-let lastGestureText = '';
-let lastModeText = '';
-let lastFpsText = '';
+let lastHudAt = 0;
+let lastHoverPickAt = 0;
 let wasHidden = false;
 
-function setTextIfChanged(el, prev, next) {
-  if (next !== prev) el.textContent = next;
-  return next;
+/** 差异更新文本：内容没变绝不碰 DOM，避免 60Hz 无效重排 */
+function setTextIfChanged(el, text) {
+  if (!el || el.textContent === text) return;
+  el.textContent = text;
 }
 
 function formatFpsHud() {
@@ -721,20 +741,21 @@ function formatFpsHud() {
   return `${pacer.fps.toFixed(0)} fps · 渲染 ${renderCost.toFixed(1)} ms · 画质 ${pct}%${bloomTag}`;
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pacer.reset(performance.now());
+});
+
 function frame(now) {
   requestAnimationFrame(frame);
-  if (document.hidden) {
-    wasHidden = true;
-    return;   // 后台不渲染，回来重置节拍器不跳帧
-  }
+  if (document.hidden) { wasHidden = true; return; }   // 后台不渲染，回来重置时钟不跳帧
   if (wasHidden) {
     wasHidden = false;
     pacer.reset(now);
   }
 
-  const pace = pacer.tick(now);
-  if (!pace.render) return;
-  const dt = pace.dt;
+  const tick = pacer.tick(now);
+  if (!tick.render) return;
+  const dt = tick.dt;
 
   if (now - handSeenAt > 400) latestHand = null; // 手离开画面一段时间就当作没手
 
@@ -746,9 +767,10 @@ function frame(now) {
       const waited = (now - introHoldStart) / 1000;
       if (cameraSettled || waited >= CONFIG.intro.startDelay) startIntro();
       else {
-        els.loaderText.textContent = isTouchDevice
-          ? '正在准备摄像头…（可直接开始）'
-          : '等待摄像头授权…（最多 15 秒）';
+        setTextIfChanged(
+          els.loaderText,
+          isTouchDevice ? '正在准备摄像头…（可直接开始）' : '等待摄像头授权…（最多 15 秒）',
+        );
         return;
       }
     } else {
@@ -771,17 +793,17 @@ function frame(now) {
     rig.update(dt, null);
     tree.update(dt, rig);
     renderCost = tree.lastRenderCost || 0;
-    const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
-    if (govRes) {
-      tree.setPixelRatio(govRes.pr);
-      tree.setBloomEnabled(govRes.bloomEnabled);
+    const adj = governor.update(dt, { fps: pacer.fps, renderCost });
+    if (adj) {
+      tree.setPixelRatio(adj.pr);
+      tree.setBloomEnabled(adj.bloomEnabled);
     }
-    lastGestureText = setTextIfChanged(els.gesture, lastGestureText, '🔄 恢复中');
-    lastModeText = setTextIfChanged(els.mode, lastModeText, '散开 → 聚合（完成前不响应手势）');
+    setTextIfChanged(els.gesture, '🔄 恢复中');
+    setTextIfChanged(els.mode, '散开 → 聚合（完成前不响应手势）');
     els.handDot.classList.remove('on');
     if (now - lastFpsHudAt > 500) {
       lastFpsHudAt = now;
-      lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
+      setTextIfChanged(els.fps, formatFpsHud());
     }
     return;
   }
@@ -820,40 +842,40 @@ function frame(now) {
   }
   frame._wasPinched = out.pinched;
 
-  // 手悬停在相框上时放大一点（限频 20Hz，避免每帧 60 次射线检测）
+  // 手悬停在相框上时放大一点（限频 20Hz，避免每帧对照片树做射线检测）
   if (out.hand && !tree.focusedPhoto) {
-    if (now - lastPickAt >= 50) {
-      lastPickAt = now;
+    if (now - lastHoverPickAt >= 50) {
+      lastHoverPickAt = now;
       tree.setHovered(tree.pickAt(out.hand.x, out.hand.y));
     }
-  } else if (!out.hand && tree.hovered) {
+  } else if (!out.hand) {
     tree.setHovered(null);
   }
 
   rig.update(dt, out.hand);
   tree.update(dt, rig);
   renderCost = tree.lastRenderCost || 0;
-
-  const govRes = governor.update(dt, { fps: pacer.fps, renderCost });
-  if (govRes) {
-    tree.setPixelRatio(govRes.pr);
-    tree.setBloomEnabled(govRes.bloomEnabled);
+  const adj = governor.update(dt, { fps: pacer.fps, renderCost });
+  if (adj) {
+    tree.setPixelRatio(adj.pr);
+    tree.setBloomEnabled(adj.bloomEnabled);
   }
 
-  // 画面上的手部指示点（translate3d 走 GPU 合成层）
+  // 画面上的手部指示点（用 translate3d 走独立合成层，适配 visualViewport）
   if (out.hand) {
     els.handDot.classList.add('on');
-    const x = out.hand.x * window.innerWidth;
-    const y = out.hand.y * window.innerHeight;
-    els.handDot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    const vp = getViewportSize();
+    const x = out.hand.x * vp.width;
+    const y = out.hand.y * vp.height;
+    els.handDot.style.transform = `translate3d(${x.toFixed(1)}px, ${y.toFixed(1)}px, 0)`;
   } else {
     els.handDot.classList.remove('on');
   }
 
-  // HUD：只在文本变化或 150ms 采样点写 DOM，避免 60Hz 触发整个面板重排重绘
-  const shownCount = out.hand ? fingerCountOf(out) : -1;
-  if (now - lastHudGestureAt >= 150 || now < intentFlashUntil || !out.hand) {
-    lastHudGestureAt = now;
+  // HUD（150ms 节流 + 差异写入，消除 60Hz DOM 重排）
+  if (now - lastHudAt >= 150) {
+    lastHudAt = now;
+    const shownCount = out.hand ? fingerCountOf(out) : -1;
     const diag = out.hand
       ? ` · [${out.hand.extended.map((e) => (e ? 1 : 0)).join('')}] · 张 ${out.openness.toFixed(2)}`
       : '';
@@ -863,38 +885,29 @@ function frame(now) {
     else gestureText = GESTURE_LABEL[out.gesture] ?? out.gesture;
     gestureText += diag;
 
-    // 按住「1」= 爱心、「2」= 生肖：显示进度，用户知道还要停多久
     const hold = morphRouter.holdProgress(shownCount, now);
     if (hold > 0.05) {
       const tag = shownCount === 1 ? '❤️' : '🐭';
       gestureText += ` · ${tag} ${Math.round(hold * 100)}%`;
     }
 
-    lastGestureText = setTextIfChanged(
-      els.gesture,
-      lastGestureText,
-      now < intentFlashUntil ? intentFlash : gestureText,
-    );
+    setTextIfChanged(els.gesture, now < intentFlashUntil ? intentFlash : gestureText);
+    const dirText = rig.spinDir > 0 ? '▶ 右转' : rig.spinDir < 0 ? '◀ 左转' : '自然自转';
+    const seqStep = morphRouter.seq.step;
+    let seqHint = '';
+    if (seqStep > 0) {
+      seqHint = ` · 👣 ${seqStep}/4`;
+      const need = morphRouter.expectedCount();
+      if (need && shownCount !== need && now - (seqStallAt || 0) > 1200) {
+        seqHint += ` · 需要 ${need} 指`;
+      }
+    }
+    setTextIfChanged(els.mode, `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`);
   }
 
-  const dirText = rig.spinDir > 0 ? '▶ 右转' : rig.spinDir < 0 ? '◀ 左转' : '自然自转';
-  const seqStep = morphRouter.seq.step;
-  let seqHint = '';
-  if (seqStep > 0) {
-    seqHint = ` · 👣 ${seqStep}/4`;
-    const need = morphRouter.expectedCount();
-    if (need && shownCount !== need && now - (seqStallAt || 0) > 1200) {
-      seqHint += ` · 需要 ${need} 指`;
-    }
-  }
-  lastModeText = setTextIfChanged(
-    els.mode,
-    lastModeText,
-    `${rig.mode === MODE.TREE ? '合拢' : '散开'} · ${dirText}${seqHint}`,
-  );
   if (now - lastFpsHudAt > 500) {
     lastFpsHudAt = now;
-    lastFpsText = setTextIfChanged(els.fps, lastFpsText, formatFpsHud());
+    setTextIfChanged(els.fps, formatFpsHud());
   }
 
   if (debugOn && now - lastDebugAt > 150) {
@@ -905,6 +918,7 @@ function frame(now) {
           ? new Date(window.__HOLO_BUILD__).toLocaleString('zh-CN', { hour12: false })
           : 'dev'
       }`,
+      `平台 ${PLATFORM.os}/${PLATFORM.browser} · 档位 ${PROFILE.tier}${tree.gpuInfo?.isSoftware ? ' (SW)' : ''}`,
       `画面 ${formatFpsHud()}`,
       `手势识别 ${fps} fps`,
       `张开度 ${out.openness.toFixed(2)}  (张开>${CONFIG.gesture.openOn} / 握拳<${CONFIG.gesture.fistOn})`,
@@ -933,6 +947,7 @@ function scheduleResize() {
 window.addEventListener('resize', scheduleResize);
 window.addEventListener('orientationchange', scheduleResize);
 window.visualViewport?.addEventListener('resize', scheduleResize);
+window.addEventListener('pagehide', () => tracker.stop());
 
 requestAnimationFrame(frame);
 
@@ -1016,7 +1031,9 @@ function setGateState(state) {
   } else {
     btn.disabled = false;
     btn.textContent = '启用摄像头';
-    note.textContent = '';
+    note.textContent = PLATFORM.isWeChat
+      ? '若微信内无法开摄像头，可点右上角「···」选「在浏览器打开」，或直接点下方用手指玩。'
+      : '';
   }
 
   if (state === 'insecure') {
@@ -1043,32 +1060,30 @@ function removeGate() {
   setTimeout(() => gate.remove(), 400);
 }
 
-let cameraSkipped = false;
+let warmupTimer = 0;
 
 gate.addEventListener('click', (e) => {
   const action = e.target?.dataset?.action;
   if (action === 'start') {
-    cameraSkipped = false;
+    clearTimeout(warmupTimer);
     startCamera();
   }
   if (action === 'skip') {
-    cameraSkipped = true;
-    cameraSettled = true;   // 用户明确不启用摄像头 → 立刻停掉后台模型预热，省流量省内存
+    clearTimeout(warmupTimer);
+    userSkippedCamera = true;
     tracker.cancelWarmup();
+    cameraSettled = true;   // 用户明确不启用摄像头 → 开场不必再等
     removeGate();
   }
 });
 
-// 手机上必须先有一次点击（iOS 的硬性要求）；桌面直接尝试
-if (isTouchDevice) {
+// iOS / 移动端 / 内置浏览器必须先由用户点击触发授权；桌面浏览器直接尝试
+if (PLATFORM.needsCameraGesture) {
   setGateState('idle');
-  // 用户看引导卡片的 2~4 秒就提前在后台单飞拉模型；如果点跳过会立刻 abort
-  setTimeout(() => {
-    if (!cameraSkipped && !cameraStarting) tracker.warmup();
-  }, 500);
+  warmupTimer = setTimeout(() => tracker.warmup(), 500);
 } else {
   startCamera();
 }
 
 // 方便调试
-window.__holo = { tree, rig, recognizer, tracker, pacer, governor };
+window.__holo = { tree, rig, recognizer, tracker, platform: PLATFORM, profile: PROFILE };

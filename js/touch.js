@@ -32,7 +32,7 @@ export function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleT
 
   function onPointerDown(e) {
     pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    canvas.setPointerCapture?.(e.pointerId);
+    try { canvas.setPointerCapture?.(e.pointerId); } catch {}
     rig.touch();
 
     if (pointers.size === 1) {
@@ -109,11 +109,18 @@ export function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleT
     }
   }
 
+  // iOS Safari 禁止双指手势触发系统缩放，避免抢走 3D 捏合缩放
+  function onSafariGesture(e) {
+    e.preventDefault();
+  }
+
   canvas.addEventListener('pointerdown', onPointerDown);
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerUp);
   canvas.addEventListener('pointerleave', onPointerUp);
+  canvas.addEventListener('gesturestart', onSafariGesture, { passive: false });
+  canvas.addEventListener('gesturechange', onSafariGesture, { passive: false });
 
   return () => {
     canvas.removeEventListener('pointerdown', onPointerDown);
@@ -121,5 +128,7 @@ export function attachPointerControls(canvas, rig, { onDoubleTap, onTap, doubleT
     canvas.removeEventListener('pointerup', onPointerUp);
     canvas.removeEventListener('pointercancel', onPointerUp);
     canvas.removeEventListener('pointerleave', onPointerUp);
+    canvas.removeEventListener('gesturestart', onSafariGesture);
+    canvas.removeEventListener('gesturechange', onSafariGesture);
   };
 }

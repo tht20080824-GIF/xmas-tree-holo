@@ -3,9 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#04070c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>HOLO TREE · 手势圣诞树</title>
   <link rel="icon" href="data:," />
-  <link href="https://fonts.googleapis.com/css2?family=Italiana&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Italiana&family=Noto+Serif+SC:wght@400;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <meta name="description" content="用摄像头手势控制的 3D 粒子圣诞树" />
   <link rel="stylesheet" href="./css/app.css" />
 
@@ -87,7 +90,7 @@
       <span class="cam-dot"></span>
       <span>CAM</span>
     </div>
-    <video id="cam-video" playsinline muted></video>
+    <video id="cam-video" playsinline webkit-playsinline="true" x5-playsinline="true" muted autoplay></video>
     <canvas id="cam-canvas" width="160" height="120"></canvas>
     <div class="cam-tip">按 C 收起</div>
   </div>
