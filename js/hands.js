@@ -16,7 +16,7 @@
 const MIRROR_MP = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
 const MIRROR_WASM_JS = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.js';
 const MIRROR_WASM_BIN = 'https://cdn.jsdmirror.com/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.wasm';
-const MIRROR_MODEL = 'https://cdn.jsdmirror.com/gh/thtdh007/THTdh007@main/docs/vendor/mediapipe/hand_landmarker.task';
+const MIRROR_MODEL = 'https://cdn.jsdmirror.com/gh/tht20080824-GIF/xmas-tree-holo@main/docs/vendor/mediapipe/hand_landmarker.task';
 
 const CDN_MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.mjs';
 const CDN_WASM_JS = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm/vision_wasm_internal.js';
