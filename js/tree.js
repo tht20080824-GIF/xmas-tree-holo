@@ -41,10 +41,6 @@ import { classifyGpuRenderer, getViewportSize } from './platform.js';
 const TMP_OBJ = new THREE.Object3D();
 const TMP_COLOR = new THREE.Color();
 const TMP_SIZE = new THREE.Vector2();
-const TMP_DIR = new THREE.Vector3();
-const TMP_FOCUS_POS = new THREE.Vector3();
-const TMP_HOME_POS = new THREE.Vector3();
-const TMP_HOME_QUAT = new THREE.Quaternion();
 const TMP_RIGHT = new THREE.Vector3();
 const TMP_WORLD = new THREE.Vector3();
 const TMP_EDGE = new THREE.Vector3();
@@ -63,32 +59,6 @@ function radialTexture(inner, outer, size = 256) {
   g.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, size, size);
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-/** 聚焦时的描边光效：画一个带辉光的圆角方框 */
-function frameGlowTexture(size = 512) {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const inset = size * 0.1;
-  const r = size * 0.04;
-
-  ctx.strokeStyle = 'rgba(255, 214, 140, 0.95)';
-  ctx.lineWidth = size * 0.016;
-  ctx.shadowColor = 'rgba(255, 170, 70, 0.95)';
-  ctx.shadowBlur = size * 0.06;
-  ctx.beginPath();
-  if (typeof ctx.roundRect === 'function') {
-    ctx.roundRect(inset, inset, size - inset * 2, size - inset * 2, r);
-  } else {
-    ctx.rect(inset, inset, size - inset * 2, size - inset * 2);
-  }
-  ctx.stroke();
-  ctx.stroke(); // 描两遍，辉光更实
-
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
@@ -193,8 +163,8 @@ export class HoloTree {
     this.photos = [];
     this.hovered = null;
 
-    // 照片聚焦（飞到镜头前）状态
-    this.focus = { node: null, t: 0, closing: false };
+    // 聚焦状态交由纯净 DOM 照片查看器呈现（虚化背景 + 1:1 还原原图，拒绝一切附加光效）
+    this.focus = { node: null };
 
     this._initRenderer();
     this._initScene();
@@ -305,22 +275,6 @@ export class HoloTree {
     glow.scale.set(40, 40, 1);
     glow.position.set(0, this.cfg.particles.floorY - 2, 0);
     this.scene.add(glow);
-
-    // 聚焦照片时的背景压暗层 + 独立后置渲染场景（绕过 UnrealBloomPass，保证展开照片零过曝、1:1 原片色彩）
-    this.focusScene = new THREE.Scene();
-    this.focusScene.environment = this.scene.environment;
-    this.focusScene.add(new THREE.AmbientLight(0xffffff, 0.72));
-    const focusKey = new THREE.DirectionalLight(0xfff4e0, 1.05);
-    focusKey.position.set(6, 10, 12);
-    this.focusScene.add(focusKey);
-
-    this.dimPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ color: 0x03060a, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }),
-    );
-    this.dimPlane.visible = false;
-    this.dimPlane.renderOrder = 0;
-    this.focusScene.add(this.dimPlane);
   }
 
   _initParticles() {
@@ -882,152 +836,24 @@ export class HoloTree {
   }
 
   /**
-   * 照片聚焦：把相框从树里"拔"出来，飞到镜头前居中放大。
-   * 用的是 3D 对象本身，不是网页弹层 —— 所以树在背后照常转、雪照常落。
+   * 照片聚焦：记录当前打开的照片节点（实际展示由纯净照片层虚化背景并原样呈现原图，不叠加任何光效）。
    */
   focusPhoto(node) {
     if (!node) return;
-    if (this.focus.node === node) return;
-    if (this.focus.node) this._restoreFocus();
-
-    // 悬停放大过的话，先还原，否则会把 1.12 倍当成"原位姿"记下来
     this.setHovered(null);
-
-    const home = {
-      parent: node.parent,
-      local: {
-        position: node.position.clone(),
-        quaternion: node.quaternion.clone(),
-        scale: node.scale.clone(),
-      },
-    };
-
-    // 挂到独立后置场景 focusScene：绕过 Bloom 辉光叠加，保证聚焦照片色彩真实、零过曝
-    this.focusScene.attach(node);
-    node.userData.focusHome = home;
-    if (node.userData.photoMat) {
-      node.userData.photoMat.color.setHex(0xffffff);
-      node.userData.photoMat.toneMapped = false;
-      node.userData.photoMat.needsUpdate = true;
-    }
-
-    if (!node.userData.focusGlow) {
-      const glow = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.86, 1.86),
-        new THREE.MeshBasicMaterial({
-          map: frameGlowTexture(),
-          transparent: true,
-          opacity: 0,
-          depthWrite: false,
-          depthTest: true,
-          blending: THREE.AdditiveBlending,
-          toneMapped: false,
-        }),
-      );
-      glow.position.z = -0.06;
-      node.add(glow);
-      node.userData.focusGlow = glow;
-    }
-
     this.focus.node = node;
-    this.focus.closing = false;
-    this.focus.t = Math.max(this.focus.t, 0.001);
   }
 
   unfocusPhoto() {
-    if (this.focus.node) this.focus.closing = true;
+    this.focus.node = null;
   }
 
   get focusedPhoto() {
     return this.focus.node;
   }
 
-  _restoreFocus() {
-    const f = this.focus;
-    const node = f.node;
-    if (!node) return;
-
-    const home = node.userData.focusHome;
-    if (home) {
-      home.parent.add(node);
-      node.position.copy(home.local.position);
-      node.quaternion.copy(home.local.quaternion);
-      node.scale.copy(home.local.scale);
-      node.userData.focusHome = null;
-    }
-    if (node.userData.photoMat) {
-      node.userData.photoMat.color.setHex(0xb0b0b0);
-      node.userData.photoMat.toneMapped = true;
-      node.userData.photoMat.needsUpdate = true;
-    }
-    if (node.userData.focusGlow) node.userData.focusGlow.material.opacity = 0;
-
-    f.node = null;
-    f.t = 0;
-    f.closing = false;
-  }
-
-  _updateFocus(dt) {
-    const f = this.focus;
-
-    if (!f.node) {
-      if (this.dimPlane.visible) {
-        this.dimPlane.material.opacity *= Math.exp(-8 * dt);
-        this.dimPlane.visible = this.dimPlane.material.opacity > 0.005;
-      }
-      return;
-    }
-
-    const node = f.node;
-    const cam = this.camera;
-    const target = f.closing ? 0 : 1;
-    f.t += (target - f.t) * (1 - Math.exp(-7 * dt));
-
-    const dir = TMP_DIR.set(0, 0, -1).applyQuaternion(cam.quaternion);
-    const dist = 4.6;
-    const focusPos = TMP_FOCUS_POS.copy(cam.position).addScaledVector(dir, dist);
-
-    // 让照片高约占画面 62%，手机竖屏也不会顶出边界
-    const visH = 2 * dist * Math.tan((cam.fov * Math.PI / 180) / 2);
-    const targetScale = (visH * 0.62) / 1.62;
-
-    // 原位姿要每帧重算：树一直在转，旧的世界坐标会飘
-    const home = node.userData.focusHome;
-    let homePos;
-    let homeQuat;
-    let homeScale;
-    if (home) {
-      home.parent.updateMatrixWorld();
-      homePos = TMP_HOME_POS.copy(home.local.position).applyMatrix4(home.parent.matrixWorld);
-      homeQuat = home.parent
-        .getWorldQuaternion(TMP_HOME_QUAT)
-        .multiply(home.local.quaternion);
-      homeScale = home.local.scale.x;
-    } else {
-      homePos = TMP_HOME_POS.copy(focusPos);
-      homeQuat = TMP_HOME_QUAT.copy(cam.quaternion);
-      homeScale = targetScale;
-    }
-
-    const t = f.t;
-    node.position.lerpVectors(homePos, focusPos, t);
-    node.quaternion.slerpQuaternions(homeQuat, cam.quaternion, t);
-    node.scale.setScalar(homeScale + (targetScale - homeScale) * t);
-
-    if (node.userData.focusGlow) {
-      node.userData.focusGlow.material.opacity = 0.26 * t * (0.88 + 0.12 * Math.sin(this.time * 2.4));
-    }
-
-    // 背景压暗层：比照片更远 28%，只压暗后面的场景
-    const dimDist = dist * 1.28;
-    const dimH = 2 * dimDist * Math.tan((cam.fov * Math.PI / 180) / 2);
-    this.dimPlane.position.copy(cam.position).addScaledVector(dir, dimDist);
-    this.dimPlane.quaternion.copy(cam.quaternion);
-    this.dimPlane.scale.set(dimH * 1.7, dimH * 1.1, 1);
-    this.dimPlane.visible = t > 0.01;
-    this.dimPlane.material.opacity = 0.5 * t;
-
-    if (f.closing && f.t < 0.02) this._restoreFocus();
+  _updateFocus() {
+    // 聚焦展示已交由纯净原图查看器，不再在 3D 场景里叠加光晕/相框光效
   }
 
   /**
@@ -1097,19 +923,24 @@ export class HoloTree {
     if (node) node.scale.setScalar(node.userData.baseScale * 1.12);
   }
 
-  /** 取出相框里的图，供全屏查看；返回 dataURL 或图片地址 */
+  /** 取出照片的完整原图地址（优先返回未裁切原片 fullSrc，其次程序生成图） */
   photoSource(node) {
+    if (node?.userData?.fullSrc) return node.userData.fullSrc;
     const img = node?.userData?.texture?.image;
     if (!img) return null;
     if (img.src) return img.src;
-    if (typeof img.toDataURL === 'function') return img.toDataURL('image/jpeg', 0.92);
+    if (typeof img.toDataURL === 'function') return img.toDataURL('image/png');
     return null;
   }
 
-  /** 把用户原图等比居中裁切并缩放到 ≤1024px，既不拉伸变形，又省下 ~90% GPU 显存 */
-  _loadPhotoTexture(source) {
+  /**
+   * 加载用户照片：
+   * - fullSrc：保留未裁切、未调色、原比例的完整原图（供打开照片时 1:1 还原展示）
+   * - texture：居中缩放到 ≤1024px 供树上小相框轻量显示（省 ~90% GPU 显存）
+   */
+  _loadPhotoAsset(source) {
     const isBlob = typeof source !== 'string';
-    const url = isBlob ? URL.createObjectURL(source) : source;
+    const fullSrc = isBlob ? URL.createObjectURL(source) : source;
     const canvas = document.createElement('canvas');
     canvas.width = 16;
     canvas.height = 16;
@@ -1121,28 +952,21 @@ export class HoloTree {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
-      try {
-        const maxSide = this.mobile ? 768 : 1024;
-        const iw = img.naturalWidth || img.width || maxSide;
-        const ih = img.naturalHeight || img.height || maxSide;
-        const crop = Math.min(iw, ih);
-        const sx = (iw - crop) * 0.5;
-        const sy = (ih - crop) * 0.5;
-        const outSize = Math.min(maxSide, crop);
-        canvas.width = outSize;
-        canvas.height = outSize;
-        const cctx = canvas.getContext('2d');
-        cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
-        tex.needsUpdate = true;
-      } finally {
-        if (isBlob) URL.revokeObjectURL(url);
-      }
+      const maxSide = this.mobile ? 768 : 1024;
+      const iw = img.naturalWidth || img.width || maxSide;
+      const ih = img.naturalHeight || img.height || maxSide;
+      const crop = Math.min(iw, ih);
+      const sx = (iw - crop) * 0.5;
+      const sy = (ih - crop) * 0.5;
+      const outSize = Math.min(maxSide, crop);
+      canvas.width = outSize;
+      canvas.height = outSize;
+      const cctx = canvas.getContext('2d');
+      cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
+      tex.needsUpdate = true;
     };
-    img.onerror = () => {
-      if (isBlob) URL.revokeObjectURL(url);
-    };
-    img.src = url;
-    return tex;
+    img.src = fullSrc;
+    return { texture: tex, fullSrc, isBlob };
   }
 
   /** 外部传入图片（File/Blob/URL）时加一张照片；优先替换默认占位图，总上限 CONFIG.photos.max（15 张） */
@@ -1150,9 +974,14 @@ export class HoloTree {
     const placeholder = this.photos.find((p) => p?.userData?.isDefault);
     if (placeholder) {
       const oldTex = placeholder.userData.texture;
-      const texture = this._loadPhotoTexture(source);
+      if (placeholder.userData.fullSrcIsBlob && placeholder.userData.fullSrc) {
+        URL.revokeObjectURL(placeholder.userData.fullSrc);
+      }
+      const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
       placeholder.userData.isDefault = false;
       placeholder.userData.texture = texture;
+      placeholder.userData.fullSrc = fullSrc;
+      placeholder.userData.fullSrcIsBlob = isBlob;
       if (placeholder.userData.photoMat) {
         placeholder.userData.photoMat.map = texture;
         placeholder.userData.photoMat.needsUpdate = true;
@@ -1165,8 +994,10 @@ export class HoloTree {
       console.warn(`[tree] 最多 ${this.cfg.photos.max} 张，先忽略新的`);
       return null;
     }
-    const texture = this._loadPhotoTexture(source);
+    const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
     const node = this.addPhotoPlane(texture, null, { isDefault: false });
+    node.userData.fullSrc = fullSrc;
+    node.userData.fullSrcIsBlob = isBlob;
     return node;
   }
 
@@ -1976,13 +1807,6 @@ export class HoloTree {
     }
     const __t0 = performance.now();
     this.composer.render();
-    if (this.focus.node || this.dimPlane.visible) {
-      const prevAutoClear = this.renderer.autoClear;
-      this.renderer.autoClear = false;
-      this.renderer.clearDepth();
-      this.renderer.render(this.focusScene, this.camera);
-      this.renderer.autoClear = prevAutoClear;
-    }
     // 渲染耗时：main 用它区分「渲染慢」和「屏幕慢」，也是自适应降级的依据
     this.lastRenderCost = performance.now() - __t0;
   }
@@ -2092,6 +1916,11 @@ export class HoloTree {
   }
 
   dispose() {
+    for (const p of this.photos) {
+      if (p?.userData?.fullSrcIsBlob && p.userData.fullSrc) {
+        URL.revokeObjectURL(p.userData.fullSrc);
+      }
+    }
     const canvas = this.renderer.domElement;
     if (this._handleContextLost) canvas.removeEventListener('webglcontextlost', this._handleContextLost, false);
     if (this._handleContextRestored) canvas.removeEventListener('webglcontextrestored', this._handleContextRestored, false);

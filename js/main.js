@@ -238,6 +238,7 @@ function flashBridge() {
 // 按 R：把当前这条序列丢掉，重建一条，从头再放一遍（播到一半按也生效）
 function replayIntro() {
   if (performance.now() < morphLockUntil) return;
+  if (tree.focusedPhoto) closePhoto();
   if (tree.textActive) tree.hideText();
   if (!CONFIG.intro.enabled) {
     toast('开场动画已关闭');
@@ -266,18 +267,53 @@ function replayIntro() {
 // 手机上没键盘：右上角按钮点一下就能重播
 els.replay?.addEventListener('click', replayIntro);
 
-// ------------------------------------------------------------------ 照片聚焦
-// 照片不再用 DOM 弹层，而是把相框本身"拔"到镜头前（效果见 tree.js 的 focusPhoto）。
-// 好处是渲染循环完全不中断：树照常转、雪照常落，照片就悬在场景中央。
+// ------------------------------------------------------------------ 照片查看器
+// 打开照片时虚化背景、1:1 直接还原照片本体（原比例、原色彩），拒绝叠加任何光效/辉光。
+
+let photoViewer = null;
+
+function ensurePhotoViewer() {
+  if (photoViewer) return photoViewer;
+  photoViewer = document.createElement('div');
+  photoViewer.id = 'photo-viewer';
+  photoViewer.innerHTML = `
+    <button type="button" class="photo-viewer-close" aria-label="关闭照片">×</button>
+    <figure class="photo-viewer-stage">
+      <img id="photo-viewer-img" alt="照片预览" decoding="async" />
+      <figcaption id="photo-viewer-caption"></figcaption>
+    </figure>
+  `;
+  document.body.appendChild(photoViewer);
+  photoViewer.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closePhoto();
+  });
+  return photoViewer;
+}
 
 function openPhoto(node) {
   if (!node) return;
+  const src = tree.photoSource(node);
+  if (!src) return;
+  const viewer = ensurePhotoViewer();
+  const img = viewer.querySelector('#photo-viewer-img');
+  const cap = viewer.querySelector('#photo-viewer-caption');
+  img.src = src;
+  const caption = tree.photoCaption(node);
+  cap.textContent = caption;
+  cap.hidden = !caption;
+
   tree.focusPhoto(node);
   tree.setHovered(null);
+  document.body.classList.add('photo-open');
+  viewer.classList.add('on');
 }
 
 function closePhoto() {
+  if (!tree.focusedPhoto && !photoViewer?.classList.contains('on')) return;
   tree.unfocusPhoto();
+  document.body.classList.remove('photo-open');
+  photoViewer?.classList.remove('on');
 }
 
 // ---------------------------------------------------------------- 照片文字

@@ -193,8 +193,11 @@ test('跨端兼容性回归守护：着色器/FBO/上下文丢失/摄像头降�
   assert.ok(htmlSrc.includes('media="print"'), 'index.html Google 字体必须非阻塞加载');
   assert.ok(cssSrc.includes('100dvh') && cssSrc.includes('overscroll-behavior: none'), 'app.css 必须适配 100dvh 与防橡皮筋回弹');
   assert.ok(!cssSrc.includes('blur(14px)'), '桌面悬浮面板不能对活 WebGL 画布做 14px backdrop-filter 模糊');
-  assert.ok(treeSrc.includes('this.focusScene') && treeSrc.includes('clearDepth()'), '聚焦照片必须走后置 focusScene 绕过 Bloom 防过曝');
-  assert.ok(treeSrc.includes('_loadPhotoTexture') && treeSrc.includes('URL.revokeObjectURL'), '上传照片必须缩图裁切并释放 ObjectURL');
+  assert.ok(cssSrc.includes('body.photo-open #app') && cssSrc.includes('filter: blur(16px)'), '打开照片时应虚化背景突出照片本体');
+  assert.ok(!treeSrc.includes('focusGlow') && !treeSrc.includes('frameGlowTexture'), '打开照片不能叠加任何额外光效/辉光');
+  assert.ok(treeSrc.includes('_loadPhotoAsset') && treeSrc.includes('fullSrc') && treeSrc.includes('URL.revokeObjectURL'), '上传照片应保留原比例原图 fullSrc 并按需释放 ObjectURL');
+  const mainSrc = fs.readFileSync(path.join(root, 'js/main.js'), 'utf8');
+  assert.ok(mainSrc.includes('photo-viewer-img') && mainSrc.includes('photo-open'), '打开照片应使用纯净查看器还原照片本体');
   assert.ok(handsSrc.includes('_detectCostMs'), 'hands.js 必须根据推理耗时自适应节流');
   const cfgSrc = fs.readFileSync(path.join(root, 'js/config.js'), 'utf8');
   assert.ok(/photos:\s*\{[\s\S]*?max:\s*15\b/.test(cfgSrc), '照片上限应为 15 张');

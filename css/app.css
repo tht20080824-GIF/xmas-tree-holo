@@ -30,6 +30,19 @@ html, body {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+  transition: filter 0.28s ease, transform 0.28s ease;
+}
+body.photo-open #app {
+  filter: blur(16px) brightness(0.42);
+  transform: scale(1.04);
+}
+body.photo-open #hud,
+body.photo-open #legend,
+body.photo-open #tools,
+body.photo-open #cam-panel,
+body.photo-open #hand-dot {
+  opacity: 0.12;
+  pointer-events: none;
 }
 #app canvas {
   display: block;
@@ -481,7 +494,86 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
   min-height: 1em;
 }
 
-/* 照片聚焦已改为 3D 动画（见 js/tree.js 的 focusPhoto），这里不再需要 DOM 浮层样式 */
+/* ------------------------------------------------- 纯净照片查看器（虚化背景、原图还原、零光效） */
+#photo-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(28px + env(safe-area-inset-top, 0px))
+    calc(20px + env(safe-area-inset-right, 0px))
+    calc(28px + env(safe-area-inset-bottom, 0px))
+    calc(20px + env(safe-area-inset-left, 0px));
+  background: rgba(4, 7, 12, 0.36);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 0.24s ease, visibility 0.24s ease;
+  cursor: zoom-out;
+}
+#photo-viewer.on {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+.photo-viewer-stage {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: min(90vw, 1120px);
+  max-height: 86vh;
+  transform: scale(0.95);
+  transition: transform 0.24s ease;
+}
+#photo-viewer.on .photo-viewer-stage {
+  transform: scale(1);
+}
+#photo-viewer-img {
+  display: block;
+  max-width: min(90vw, 1120px);
+  max-height: 78vh;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 10px;
+  border: none;
+  filter: none;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+  background: transparent;
+}
+#photo-viewer-caption {
+  margin-top: 14px;
+  max-width: min(84vw, 680px);
+  color: #f2f5f7;
+  font-size: 15px;
+  line-height: 1.5;
+  text-align: center;
+  text-shadow: none;
+  letter-spacing: 0.03em;
+}
+.photo-viewer-close {
+  position: fixed;
+  top: calc(18px + env(safe-area-inset-top, 0px));
+  right: calc(18px + env(safe-area-inset-right, 0px));
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(12, 16, 22, 0.65);
+  color: #eef4f6;
+  font-size: 24px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.photo-viewer-close:hover {
+  background: rgba(24, 30, 38, 0.85);
+}
 
 /* ------------------------------------------------- 开场动画：文字层 / 闪光 / 跳过 */
 #intro-text {
