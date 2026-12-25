@@ -81,25 +81,25 @@ test('FramePacer：后台切回 reset() 后不补帧跳变，dt 封顶 50ms', ()
   assert.ok(r.dt <= 0.05 && r.dt > 0, `reset 后 dt 应受限且平滑，实际 ${r.dt}`);
 });
 
-test('QualityGovernor：手机 GPU 满载（FPS 低但 CPU renderCost 仅 4ms）也能降 DPR 并关 Bloom 兜底', () => {
+test('QualityGovernor：手机 GPU 满载（FPS 低但 CPU renderCost 仅 4ms）也能降 DPR 并关 Bloom 兜底，且带冷却防抖动', () => {
   const gov = new QualityGovernor({ basePr: 1.25, minPr: 0.65, mobile: true, checkIntervalSec: 1.0 });
 
-  // 连续模拟 10 秒 GPU 瓶颈：fps=35, renderCost=4ms
-  for (let s = 0; s < 10; s++) {
+  // 连续模拟 GPU 瓶颈（含每次调档后的 3 秒冷却防反复重建 FBO）：fps=35, renderCost=4ms
+  for (let s = 0; s < 25; s++) {
     gov.update(1.0, { fps: 35, renderCost: 4 });
   }
 
   assert.equal(gov.pr, 0.65, '应逐级把 DPR 降到底部 0.65');
   assert.equal(gov.bloomEnabled, false, '移动端 DPR 触底仍 <48fps 时应关 Bloom 兜底');
 
-  // 恢复流畅后，先恢复 Bloom，再逐步升回 DPR
-  for (let s = 0; s < 5; s++) {
+  // 恢复流畅后需度过冷却 + 连续 10 轮满帧，优先恢复 Bloom，再逐步升回 DPR
+  for (let s = 0; s < 13; s++) {
     gov.update(1.0, { fps: 60, renderCost: 5 });
   }
-  assert.equal(gov.bloomEnabled, true, '连续 5 轮满帧应优先恢复 Bloom');
+  assert.equal(gov.bloomEnabled, true, '持续稳帧后应优先恢复 Bloom');
   assert.equal(gov.pr, 0.65, '刚恢复 Bloom 这一轮先不升 DPR，防震荡');
 
-  for (let s = 0; s < 5; s++) {
+  for (let s = 0; s < 14; s++) {
     gov.update(1.0, { fps: 60, renderCost: 5 });
   }
   assert.ok(gov.pr > 0.65, '继续满帧后应逐步回升 DPR');
@@ -107,7 +107,7 @@ test('QualityGovernor：手机 GPU 满载（FPS 低但 CPU renderCost 仅 4ms）
 
 test('QualityGovernor：桌面端降到 minPr 后不关闭 Bloom', () => {
   const gov = new QualityGovernor({ basePr: 1.5, minPr: 0.75, mobile: false, checkIntervalSec: 1.0 });
-  for (let s = 0; s < 12; s++) {
+  for (let s = 0; s < 30; s++) {
     gov.update(1.0, { fps: 40, renderCost: 18 });
   }
   assert.equal(gov.pr, 0.75);
@@ -208,8 +208,10 @@ test('hands 选源：本地/局域网优先同源 vendor，单文件无 vendor �
   assert.ok(cdnOnly.wasmBin.every((u) => !u.includes('/vendor/')));
 });
 
-test('hands delegate：手机直走 CPU，桌面先试 GPU 再退回 CPU', () => {
+test('hands delegate：手机/Safari/软件GPU 直走 CPU，非 Safari 桌面先试 GPU 再退回 CPU', () => {
   assert.deepEqual(selectDelegates(true), ['CPU']);
+  assert.deepEqual(selectDelegates({ mobile: false, isSafari: true }), ['CPU']);
+  assert.deepEqual(selectDelegates({ mobile: false, isSoftware: true }), ['CPU']);
   assert.deepEqual(selectDelegates(false), ['GPU', 'CPU']);
 });
 

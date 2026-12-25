@@ -122,6 +122,7 @@ export class QualityGovernor {
     this._elapsed = 0;
     this._slowRounds = 0;
     this._fastRounds = 0;
+    this._cooldown = 0;
   }
 
   /**
@@ -134,9 +135,14 @@ export class QualityGovernor {
     if (this._elapsed < this.checkIntervalSec) return null;
     this._elapsed = 0;
 
-    const isVerySlow = fps < 45 || renderCost > 16;
-    const isSlow = fps < 53 || renderCost > 12.5;
-    const isFast = fps >= 57.5 && renderCost < 8.5;
+    if (this._cooldown > 0) {
+      this._cooldown--;
+      return null;
+    }
+
+    const isVerySlow = fps < 42 || renderCost > 16;
+    const isSlow = fps < 50 || renderCost > 13;
+    const isFast = fps >= 58 && renderCost < 8.5;
 
     let changed = false;
 
@@ -147,7 +153,7 @@ export class QualityGovernor {
       if (this._slowRounds >= 2) {
         this._slowRounds = 0;
         if (this.pr > this.minPr + 0.01) {
-          const step = isVerySlow ? 0.2 : 0.12;
+          const step = isVerySlow ? 0.2 : 0.15;
           this.pr = Math.max(this.minPr, Math.round((this.pr - step) * 100) / 100);
           changed = true;
         } else if (this.mobile && this.bloomEnabled && fps < 48) {
@@ -159,13 +165,14 @@ export class QualityGovernor {
       this._fastRounds++;
       this._slowRounds = 0;
 
-      if (this._fastRounds >= 5) {
+      // 提高回升门槛并加冷却，避免反复重建 WebGL FBO 造成周期性卡顿
+      if (this._fastRounds >= 10) {
         this._fastRounds = 0;
         if (!this.bloomEnabled) {
           this.bloomEnabled = true;
           changed = true;
         } else if (this.pr < this.basePr - 0.01) {
-          this.pr = Math.min(this.basePr, Math.round((this.pr + 0.08) * 100) / 100);
+          this.pr = Math.min(this.basePr, Math.round((this.pr + 0.1) * 100) / 100);
           changed = true;
         }
       }
@@ -174,6 +181,7 @@ export class QualityGovernor {
       this._fastRounds = 0;
     }
 
+    if (changed) this._cooldown = 3;
     return changed ? { pr: this.pr, bloomEnabled: this.bloomEnabled, changed } : null;
   }
 }

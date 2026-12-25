@@ -71,11 +71,12 @@ export function selectAssetSources({ hostname = '', hasVendor = true, baseHref =
   };
 }
 
-/** 根据设备/GPU 类型返回首选 delegate 顺序：手机与软件渲染直走 CPU，桌面硬解先试 GPU 再退回 CPU */
+/** 根据设备/浏览器/GPU 返回首选 delegate：手机、Safari（防双 WebGL 争抢 Metal 阻塞）与软件渲染直走 CPU */
 export function selectDelegates(opts = false) {
   const mobile = typeof opts === 'object' ? !!opts.mobile : !!opts;
   const isSoftware = typeof opts === 'object' ? !!opts.isSoftware : false;
-  return (mobile || isSoftware) ? ['CPU'] : ['GPU', 'CPU'];
+  const isSafari = typeof opts === 'object' ? !!opts.isSafari : false;
+  return (mobile || isSoftware || isSafari) ? ['CPU'] : ['GPU', 'CPU'];
 }
 
 function withTimeout(promise, ms, label = 'TIMEOUT') {
@@ -195,6 +196,7 @@ export class HandTracker {
     mobile = false,
     profile = null,
     isSoftware = false,
+    isSafari = false,
   }) {
     this.video = video;
     this.onHand = onHand;
@@ -204,6 +206,7 @@ export class HandTracker {
     this.onProgress = onProgress;
     this.mobile = !!mobile;
     this.isSoftware = !!isSoftware;
+    this.isSafari = !!isSafari;
     this._camW = profile?.camWidth ?? (this.mobile ? 320 : 480);
     this._camH = profile?.camHeight ?? (this.mobile ? 240 : 360);
 
@@ -211,13 +214,15 @@ export class HandTracker {
     this.stream = null;
     this.running = false;
     this._loopActive = false;
+    this._timerId = 0;
     this._lastVideoTime = -1;
     this._lastDetectTs = 0;
     this._lastFpsAt = 0;
-    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 20 : 30);
-    this._fpsIdle = profile?.handFpsIdle ?? (this.mobile ? 12 : 15);
+    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 16 : 18);
+    this._fpsIdle = profile?.handFpsIdle ?? 8;
     this._fpsTarget = this._fpsIdle;
     this._lastDetectAt = 0;
+    this._detectCostMs = 0;
     this._frames = 0;
 
     // 全链路单飞表：key -> Promise<ArrayBuffer | Module>
@@ -402,7 +407,11 @@ export class HandTracker {
       });
 
     try {
-      const delegates = selectDelegates({ mobile: this.mobile, isSoftware: this.isSoftware });
+      const delegates = selectDelegates({
+        mobile: this.mobile,
+        isSoftware: this.isSoftware,
+        isSafari: this.isSafari,
+      });
       let lastErr = null;
       for (const d of delegates) {
         try {
@@ -542,16 +551,23 @@ export class HandTracker {
 
     const v = this.video;
     const nowMs = performance.now();
-    const tooSoon = nowMs - (this._lastDetectAt || 0) < 1000 / this._fpsTarget - 1;
+    // 自适应推理节流：根据单次 detectForVideo 真实耗时动态放宽间隔，绝不抢占 60fps 主渲染循环
+    const baseGap = 1000 / this._fpsTarget;
+    const minGap = Math.min(140, Math.max(baseGap, this._detectCostMs * 3.5));
+    const elapsed = nowMs - (this._lastDetectAt || 0);
+    const tooSoon = elapsed < minGap - 1;
 
     if (!tooSoon && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && v.currentTime !== this._lastVideoTime) {
       this._lastDetectAt = nowMs;
       this._lastVideoTime = v.currentTime;
       try {
         // 严格递增整数时间戳：防止 Firefox / Windows 定时器精度归整触发 MediaPipe 时间戳冲突
-        const ts = Math.max(this._lastDetectTs + 1, Math.round(performance.now()));
+        const t0 = performance.now();
+        const ts = Math.max(this._lastDetectTs + 1, Math.round(t0));
         this._lastDetectTs = ts;
         const result = this.landmarker.detectForVideo(v, ts);
+        const cost = performance.now() - t0;
+        this._detectCostMs = this._detectCostMs ? (this._detectCostMs * 0.75 + cost * 0.25) : cost;
         const lm = result?.landmarks?.[0] ?? null;
         this.onHand(lm);
 
@@ -567,18 +583,27 @@ export class HandTracker {
       }
     }
 
-    this._scheduleNext();
+    this._scheduleNext(minGap);
   };
 
-  _scheduleNext() {
-    const v = this.video;
-    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick());
-    else requestAnimationFrame(() => this._tick());
+  _scheduleNext(minGap = 60) {
+    if (!this.running) return;
+    if (this._timerId) clearTimeout(this._timerId);
+    // 按目标检测间隔调度，避免 60Hz 空转唤醒与渲染帧抢主线程
+    const wait = document.hidden || !this.landmarker ? 160 : Math.max(20, Math.round(minGap * 0.85));
+    this._timerId = setTimeout(() => {
+      this._timerId = 0;
+      this._tick();
+    }, wait);
   }
 
   stop() {
     this.running = false;
     this._loopActive = false;
+    if (this._timerId) {
+      clearTimeout(this._timerId);
+      this._timerId = 0;
+    }
     this.cancelWarmup();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;

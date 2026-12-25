@@ -419,6 +419,7 @@ const tracker = new HandTracker({
   mobile: isMobile,
   profile: PROFILE,
   isSoftware: !!tree.gpuInfo?.isSoftware,
+  isSafari: !!PLATFORM.isSafari,
   onHand,
   onStatus: statusText,
   onProgress: (pct) => {
@@ -534,9 +535,14 @@ if (isTouchDevice && gyro.supported) {
 els.file.addEventListener('change', (e) => {
   const files = Array.from(e.target.files ?? []);
   const added = files.map((f) => tree.addPhotoFromSource(f)).filter(Boolean);
+  const dropped = files.length - added.length;
   if (added.length) {
-    toast(`已加入 ${added.length} 张照片`);
+    toast(dropped > 0
+      ? `已加入 ${added.length} 张照片（已达 ${CONFIG.photos.max} 张上限）`
+      : `已加入 ${added.length} 张照片`);
     askCaption(added);   // 加完立刻让用户写照片文字
+  } else if (files.length) {
+    toast(`已达上限（最多 ${CONFIG.photos.max} 张照片）`);
   }
   els.file.value = '';
 });
@@ -854,7 +860,8 @@ function frame(now) {
 
   rig.update(dt, out.hand);
   tree.update(dt, rig);
-  renderCost = tree.lastRenderCost || 0;
+  const rawCost = tree.lastRenderCost || 0;
+  renderCost = renderCost ? (renderCost * 0.85 + rawCost * 0.15) : rawCost;
   const adj = governor.update(dt, { fps: pacer.fps, renderCost });
   if (adj) {
     tree.setPixelRatio(adj.pr);

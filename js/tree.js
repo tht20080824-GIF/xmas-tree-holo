@@ -306,13 +306,21 @@ export class HoloTree {
     glow.position.set(0, this.cfg.particles.floorY - 2, 0);
     this.scene.add(glow);
 
-    // 聚焦照片时的背景压暗层：放在照片更远处，只压暗树和粒子，不压照片
+    // 聚焦照片时的背景压暗层 + 独立后置渲染场景（绕过 UnrealBloomPass，保证展开照片零过曝、1:1 原片色彩）
+    this.focusScene = new THREE.Scene();
+    this.focusScene.environment = this.scene.environment;
+    this.focusScene.add(new THREE.AmbientLight(0xffffff, 0.72));
+    const focusKey = new THREE.DirectionalLight(0xfff4e0, 1.05);
+    focusKey.position.set(6, 10, 12);
+    this.focusScene.add(focusKey);
+
     this.dimPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ color: 0x03060a, transparent: true, opacity: 0, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: 0x03060a, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }),
     );
     this.dimPlane.visible = false;
-    this.scene.add(this.dimPlane);
+    this.dimPlane.renderOrder = 0;
+    this.focusScene.add(this.dimPlane);
   }
 
   _initParticles() {
@@ -720,7 +728,7 @@ export class HoloTree {
     const height = this.cfg.particles.height;
     const radius = this.cfg.particles.radius;
 
-    // 程序生成的 6 张装饰图，摆成照片云
+    // 程序生成的默认装饰卡片（上传自己照片时优先替换，总上限 15 张）
     for (let i = 0; i < this.cfg.photos.defaultCount; i++) {
       const t = 0.18 + (i / this.cfg.photos.defaultCount) * 0.66;
       const angle = i * 1.7 + 0.4;
@@ -730,29 +738,35 @@ export class HoloTree {
         floorY + height * t,
         Math.sin(angle) * r,
       );
-      this.addPhotoPlane(ornamentTexture(i % 3), pos);
+      this.addPhotoPlane(ornamentTexture(i % 3), pos, { isDefault: true });
     }
   }
 
   /** 金色相框 + 照片平面；pos 为空时随机找个位置 */
-  addPhotoPlane(texture, pos) {
+  addPhotoPlane(texture, pos, { isDefault = false } = {}) {
     const group = new THREE.Group();
 
     const frameMat = new THREE.MeshStandardMaterial({
-      color: 0xd8b264,
-      metalness: 1,
-      roughness: 0.18,
-      envMapIntensity: 1.6,
+      color: 0xd4ae62,
+      metalness: 0.85,
+      roughness: 0.26,
+      envMapIntensity: 1.0,
     });
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.62, 0.06), frameMat);
     group.add(frame);
 
-    const photo = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.42, 1.42),
-      new THREE.MeshBasicMaterial({ map: texture, toneMapped: false }),
-    );
+    // 挂在树上时压低到 Bloom 阈值以下并开启 toneMapped，防止亮色照片在树上过曝泛白
+    const photoMat = new THREE.MeshBasicMaterial({
+      map: texture,
+      color: 0xb0b0b0,
+      toneMapped: true,
+    });
+    const photo = new THREE.Mesh(new THREE.PlaneGeometry(1.42, 1.42), photoMat);
     photo.position.z = 0.045;
     group.add(photo);
+    group.userData.photoMesh = photo;
+    group.userData.photoMat = photoMat;
+    group.userData.isDefault = isDefault;
 
     // 照片底下的可编辑文字：一块 canvas 纹理贴在相框下方
     const capCanvas = document.createElement('canvas');
@@ -888,17 +902,24 @@ export class HoloTree {
       },
     };
 
-    this.scene.attach(node); // 保留世界位置地挪到场景根下，动画才不会打架
+    // 挂到独立后置场景 focusScene：绕过 Bloom 辉光叠加，保证聚焦照片色彩真实、零过曝
+    this.focusScene.attach(node);
     node.userData.focusHome = home;
+    if (node.userData.photoMat) {
+      node.userData.photoMat.color.setHex(0xffffff);
+      node.userData.photoMat.toneMapped = false;
+      node.userData.photoMat.needsUpdate = true;
+    }
 
     if (!node.userData.focusGlow) {
       const glow = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.9, 1.9),
+        new THREE.PlaneGeometry(1.86, 1.86),
         new THREE.MeshBasicMaterial({
           map: frameGlowTexture(),
           transparent: true,
           opacity: 0,
           depthWrite: false,
+          depthTest: true,
           blending: THREE.AdditiveBlending,
           toneMapped: false,
         }),
@@ -933,6 +954,11 @@ export class HoloTree {
       node.quaternion.copy(home.local.quaternion);
       node.scale.copy(home.local.scale);
       node.userData.focusHome = null;
+    }
+    if (node.userData.photoMat) {
+      node.userData.photoMat.color.setHex(0xb0b0b0);
+      node.userData.photoMat.toneMapped = true;
+      node.userData.photoMat.needsUpdate = true;
     }
     if (node.userData.focusGlow) node.userData.focusGlow.material.opacity = 0;
 
@@ -989,7 +1015,7 @@ export class HoloTree {
     node.scale.setScalar(homeScale + (targetScale - homeScale) * t);
 
     if (node.userData.focusGlow) {
-      node.userData.focusGlow.material.opacity = 0.9 * t * (0.85 + 0.15 * Math.sin(this.time * 2.4));
+      node.userData.focusGlow.material.opacity = 0.26 * t * (0.88 + 0.12 * Math.sin(this.time * 2.4));
     }
 
     // 背景压暗层：比照片更远 28%，只压暗后面的场景
@@ -1080,18 +1106,67 @@ export class HoloTree {
     return null;
   }
 
-  /** 外部传入图片（File/Blob/URL）时加一张照片 */
+  /** 把用户原图等比居中裁切并缩放到 ≤1024px，既不拉伸变形，又省下 ~90% GPU 显存 */
+  _loadPhotoTexture(source) {
+    const isBlob = typeof source !== 'string';
+    const url = isBlob ? URL.createObjectURL(source) : source;
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const maxSide = this.mobile ? 768 : 1024;
+        const iw = img.naturalWidth || img.width || maxSide;
+        const ih = img.naturalHeight || img.height || maxSide;
+        const crop = Math.min(iw, ih);
+        const sx = (iw - crop) * 0.5;
+        const sy = (ih - crop) * 0.5;
+        const outSize = Math.min(maxSide, crop);
+        canvas.width = outSize;
+        canvas.height = outSize;
+        const cctx = canvas.getContext('2d');
+        cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
+        tex.needsUpdate = true;
+      } finally {
+        if (isBlob) URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      if (isBlob) URL.revokeObjectURL(url);
+    };
+    img.src = url;
+    return tex;
+  }
+
+  /** 外部传入图片（File/Blob/URL）时加一张照片；优先替换默认占位图，总上限 CONFIG.photos.max（15 张） */
   addPhotoFromSource(source) {
-    const photos = this.decor.children.filter((c) => c.userData.isPhoto !== false);
-    if (photos.length > this.cfg.photos.max) {
+    const placeholder = this.photos.find((p) => p?.userData?.isDefault);
+    if (placeholder) {
+      const oldTex = placeholder.userData.texture;
+      const texture = this._loadPhotoTexture(source);
+      placeholder.userData.isDefault = false;
+      placeholder.userData.texture = texture;
+      if (placeholder.userData.photoMat) {
+        placeholder.userData.photoMat.map = texture;
+        placeholder.userData.photoMat.needsUpdate = true;
+      }
+      if (oldTex && oldTex !== texture) oldTex.dispose?.();
+      return placeholder;
+    }
+
+    if (this.photos.length >= this.cfg.photos.max) {
       console.warn(`[tree] 最多 ${this.cfg.photos.max} 张，先忽略新的`);
       return null;
     }
-    const url = typeof source === 'string' ? source : URL.createObjectURL(source);
-    const texture = new THREE.TextureLoader().load(url, (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-    });
-    const node = this.addPhotoPlane(texture, null);
+    const texture = this._loadPhotoTexture(source);
+    const node = this.addPhotoPlane(texture, null, { isDefault: false });
     return node;
   }
 
@@ -1901,6 +1976,13 @@ export class HoloTree {
     }
     const __t0 = performance.now();
     this.composer.render();
+    if (this.focus.node || this.dimPlane.visible) {
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.autoClear = false;
+      this.renderer.clearDepth();
+      this.renderer.render(this.focusScene, this.camera);
+      this.renderer.autoClear = prevAutoClear;
+    }
     // 渲染耗时：main 用它区分「渲染慢」和「屏幕慢」，也是自适应降级的依据
     this.lastRenderCost = performance.now() - __t0;
   }

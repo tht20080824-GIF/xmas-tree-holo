@@ -17,8 +17,8 @@
   --muted: #8fa3ad;
   --gold: #e9c97c;
   --mint: #4bf0b4;
-  --panel: rgba(8, 14, 18, 0.62);
-  --stroke: rgba(120, 220, 190, 0.22);
+  --panel: rgba(8, 14, 18, 0.80);
+  --stroke: rgba(120, 220, 190, 0.24);
 }
 
 * { box-sizing: border-box; }
@@ -83,15 +83,16 @@ html, body {
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ------------------------------------------------- 通用面板 */
+/* 活 WebGL 画布上禁用 backdrop-filter 实时高斯模糊，避免 Safari/Chrome/移动端每帧回读显存造成严重卡顿 */
 #hud, #legend, #tools, #cam-panel, #debug {
   position: fixed;
   z-index: 20;
   background: var(--panel);
   border: 1px solid var(--stroke);
   border-radius: 14px;
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
 }
 
 body.ui-hidden #hud,
@@ -670,9 +671,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
   padding: 9px 16px;
   border-radius: 999px;
   border: 1px solid rgba(233, 201, 124, 0.35);
-  background: rgba(8, 14, 18, 0.6);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  background: rgba(8, 14, 18, 0.78);
   color: #e9c97c;
   font-size: 12px;
   letter-spacing: 0.06em;
@@ -780,7 +779,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
 
   <div id="toast"></div>
 
-  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-25T14:04:54.047Z";</script>
+  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-25T15:01:43.087Z";</script>
 <script>
 /* 由 tools/bundle.mjs 生成 —— 不要手改，改源码后重新构建 */
 (function () {
@@ -1214,6 +1213,7 @@ const tracker = new HandTracker({
   mobile: isMobile,
   profile: PROFILE,
   isSoftware: !!tree.gpuInfo?.isSoftware,
+  isSafari: !!PLATFORM.isSafari,
   onHand,
   onStatus: statusText,
   onProgress: (pct) => {
@@ -1329,9 +1329,14 @@ if (isTouchDevice && gyro.supported) {
 els.file.addEventListener('change', (e) => {
   const files = Array.from(e.target.files ?? []);
   const added = files.map((f) => tree.addPhotoFromSource(f)).filter(Boolean);
+  const dropped = files.length - added.length;
   if (added.length) {
-    toast(`已加入 ${added.length} 张照片`);
+    toast(dropped > 0
+      ? `已加入 ${added.length} 张照片（已达 ${CONFIG.photos.max} 张上限）`
+      : `已加入 ${added.length} 张照片`);
     askCaption(added);   // 加完立刻让用户写照片文字
+  } else if (files.length) {
+    toast(`已达上限（最多 ${CONFIG.photos.max} 张照片）`);
   }
   els.file.value = '';
 });
@@ -1649,7 +1654,8 @@ function frame(now) {
 
   rig.update(dt, out.hand);
   tree.update(dt, rig);
-  renderCost = tree.lastRenderCost || 0;
+  const rawCost = tree.lastRenderCost || 0;
+  renderCost = renderCost ? (renderCost * 0.85 + rawCost * 0.15) : rawCost;
   const adj = governor.update(dt, { fps: pacer.fps, renderCost });
   if (adj) {
     tree.setPixelRatio(adj.pr);
@@ -2003,14 +2009,14 @@ const CONFIG = {
   },
 
   photos: {
-    max: 12,           // 最多放几张照片
+    max: 15,           // 最多放几张照片
     defaultCount: 6,   // 没上传时用程序生成的装饰品
   },
 
   quality: {
-    maxPixelRatio: 2,  // 高分屏别无限放大，费性能
-    bloom: { strength: 0.75, radius: 0.6, threshold: 0.35 },
-    snowCount: 700,
+    maxPixelRatio: 1.5, // 高分屏封顶 1.5，兼顾清晰度与帧率稳定
+    bloom: { strength: 0.62, radius: 0.55, threshold: 0.58 },
+    snowCount: 550,
   },
 };
 
@@ -3202,13 +3208,21 @@ class HoloTree {
     glow.position.set(0, this.cfg.particles.floorY - 2, 0);
     this.scene.add(glow);
 
-    // 聚焦照片时的背景压暗层：放在照片更远处，只压暗树和粒子，不压照片
+    // 聚焦照片时的背景压暗层 + 独立后置渲染场景（绕过 UnrealBloomPass，保证展开照片零过曝、1:1 原片色彩）
+    this.focusScene = new THREE.Scene();
+    this.focusScene.environment = this.scene.environment;
+    this.focusScene.add(new THREE.AmbientLight(0xffffff, 0.72));
+    const focusKey = new THREE.DirectionalLight(0xfff4e0, 1.05);
+    focusKey.position.set(6, 10, 12);
+    this.focusScene.add(focusKey);
+
     this.dimPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ color: 0x03060a, transparent: true, opacity: 0, depthWrite: false }),
+      new THREE.MeshBasicMaterial({ color: 0x03060a, transparent: true, opacity: 0, depthWrite: false, toneMapped: false }),
     );
     this.dimPlane.visible = false;
-    this.scene.add(this.dimPlane);
+    this.dimPlane.renderOrder = 0;
+    this.focusScene.add(this.dimPlane);
   }
 
   _initParticles() {
@@ -3616,7 +3630,7 @@ class HoloTree {
     const height = this.cfg.particles.height;
     const radius = this.cfg.particles.radius;
 
-    // 程序生成的 6 张装饰图，摆成照片云
+    // 程序生成的默认装饰卡片（上传自己照片时优先替换，总上限 15 张）
     for (let i = 0; i < this.cfg.photos.defaultCount; i++) {
       const t = 0.18 + (i / this.cfg.photos.defaultCount) * 0.66;
       const angle = i * 1.7 + 0.4;
@@ -3626,29 +3640,35 @@ class HoloTree {
         floorY + height * t,
         Math.sin(angle) * r,
       );
-      this.addPhotoPlane(ornamentTexture(i % 3), pos);
+      this.addPhotoPlane(ornamentTexture(i % 3), pos, { isDefault: true });
     }
   }
 
   /** 金色相框 + 照片平面；pos 为空时随机找个位置 */
-  addPhotoPlane(texture, pos) {
+  addPhotoPlane(texture, pos, { isDefault = false } = {}) {
     const group = new THREE.Group();
 
     const frameMat = new THREE.MeshStandardMaterial({
-      color: 0xd8b264,
-      metalness: 1,
-      roughness: 0.18,
-      envMapIntensity: 1.6,
+      color: 0xd4ae62,
+      metalness: 0.85,
+      roughness: 0.26,
+      envMapIntensity: 1.0,
     });
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.62, 0.06), frameMat);
     group.add(frame);
 
-    const photo = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.42, 1.42),
-      new THREE.MeshBasicMaterial({ map: texture, toneMapped: false }),
-    );
+    // 挂在树上时压低到 Bloom 阈值以下并开启 toneMapped，防止亮色照片在树上过曝泛白
+    const photoMat = new THREE.MeshBasicMaterial({
+      map: texture,
+      color: 0xb0b0b0,
+      toneMapped: true,
+    });
+    const photo = new THREE.Mesh(new THREE.PlaneGeometry(1.42, 1.42), photoMat);
     photo.position.z = 0.045;
     group.add(photo);
+    group.userData.photoMesh = photo;
+    group.userData.photoMat = photoMat;
+    group.userData.isDefault = isDefault;
 
     // 照片底下的可编辑文字：一块 canvas 纹理贴在相框下方
     const capCanvas = document.createElement('canvas');
@@ -3784,17 +3804,24 @@ class HoloTree {
       },
     };
 
-    this.scene.attach(node); // 保留世界位置地挪到场景根下，动画才不会打架
+    // 挂到独立后置场景 focusScene：绕过 Bloom 辉光叠加，保证聚焦照片色彩真实、零过曝
+    this.focusScene.attach(node);
     node.userData.focusHome = home;
+    if (node.userData.photoMat) {
+      node.userData.photoMat.color.setHex(0xffffff);
+      node.userData.photoMat.toneMapped = false;
+      node.userData.photoMat.needsUpdate = true;
+    }
 
     if (!node.userData.focusGlow) {
       const glow = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.9, 1.9),
+        new THREE.PlaneGeometry(1.86, 1.86),
         new THREE.MeshBasicMaterial({
           map: frameGlowTexture(),
           transparent: true,
           opacity: 0,
           depthWrite: false,
+          depthTest: true,
           blending: THREE.AdditiveBlending,
           toneMapped: false,
         }),
@@ -3829,6 +3856,11 @@ class HoloTree {
       node.quaternion.copy(home.local.quaternion);
       node.scale.copy(home.local.scale);
       node.userData.focusHome = null;
+    }
+    if (node.userData.photoMat) {
+      node.userData.photoMat.color.setHex(0xb0b0b0);
+      node.userData.photoMat.toneMapped = true;
+      node.userData.photoMat.needsUpdate = true;
     }
     if (node.userData.focusGlow) node.userData.focusGlow.material.opacity = 0;
 
@@ -3885,7 +3917,7 @@ class HoloTree {
     node.scale.setScalar(homeScale + (targetScale - homeScale) * t);
 
     if (node.userData.focusGlow) {
-      node.userData.focusGlow.material.opacity = 0.9 * t * (0.85 + 0.15 * Math.sin(this.time * 2.4));
+      node.userData.focusGlow.material.opacity = 0.26 * t * (0.88 + 0.12 * Math.sin(this.time * 2.4));
     }
 
     // 背景压暗层：比照片更远 28%，只压暗后面的场景
@@ -3976,18 +4008,67 @@ class HoloTree {
     return null;
   }
 
-  /** 外部传入图片（File/Blob/URL）时加一张照片 */
+  /** 把用户原图等比居中裁切并缩放到 ≤1024px，既不拉伸变形，又省下 ~90% GPU 显存 */
+  _loadPhotoTexture(source) {
+    const isBlob = typeof source !== 'string';
+    const url = isBlob ? URL.createObjectURL(source) : source;
+    const canvas = document.createElement('canvas');
+    canvas.width = 16;
+    canvas.height = 16;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const maxSide = this.mobile ? 768 : 1024;
+        const iw = img.naturalWidth || img.width || maxSide;
+        const ih = img.naturalHeight || img.height || maxSide;
+        const crop = Math.min(iw, ih);
+        const sx = (iw - crop) * 0.5;
+        const sy = (ih - crop) * 0.5;
+        const outSize = Math.min(maxSide, crop);
+        canvas.width = outSize;
+        canvas.height = outSize;
+        const cctx = canvas.getContext('2d');
+        cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
+        tex.needsUpdate = true;
+      } finally {
+        if (isBlob) URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      if (isBlob) URL.revokeObjectURL(url);
+    };
+    img.src = url;
+    return tex;
+  }
+
+  /** 外部传入图片（File/Blob/URL）时加一张照片；优先替换默认占位图，总上限 CONFIG.photos.max（15 张） */
   addPhotoFromSource(source) {
-    const photos = this.decor.children.filter((c) => c.userData.isPhoto !== false);
-    if (photos.length > this.cfg.photos.max) {
+    const placeholder = this.photos.find((p) => p?.userData?.isDefault);
+    if (placeholder) {
+      const oldTex = placeholder.userData.texture;
+      const texture = this._loadPhotoTexture(source);
+      placeholder.userData.isDefault = false;
+      placeholder.userData.texture = texture;
+      if (placeholder.userData.photoMat) {
+        placeholder.userData.photoMat.map = texture;
+        placeholder.userData.photoMat.needsUpdate = true;
+      }
+      if (oldTex && oldTex !== texture) oldTex.dispose?.();
+      return placeholder;
+    }
+
+    if (this.photos.length >= this.cfg.photos.max) {
       console.warn(`[tree] 最多 ${this.cfg.photos.max} 张，先忽略新的`);
       return null;
     }
-    const url = typeof source === 'string' ? source : URL.createObjectURL(source);
-    const texture = new THREE.TextureLoader().load(url, (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-    });
-    const node = this.addPhotoPlane(texture, null);
+    const texture = this._loadPhotoTexture(source);
+    const node = this.addPhotoPlane(texture, null, { isDefault: false });
     return node;
   }
 
@@ -4797,6 +4878,13 @@ class HoloTree {
     }
     const __t0 = performance.now();
     this.composer.render();
+    if (this.focus.node || this.dimPlane.visible) {
+      const prevAutoClear = this.renderer.autoClear;
+      this.renderer.autoClear = false;
+      this.renderer.clearDepth();
+      this.renderer.render(this.focusScene, this.camera);
+      this.renderer.autoClear = prevAutoClear;
+    }
     // 渲染耗时：main 用它区分「渲染慢」和「屏幕慢」，也是自适应降级的依据
     this.lastRenderCost = performance.now() - __t0;
   }
@@ -4991,11 +5079,12 @@ function selectAssetSources({ hostname = '', hasVendor = true, baseHref = 'http:
   };
 }
 
-/** 根据设备/GPU 类型返回首选 delegate 顺序：手机与软件渲染直走 CPU，桌面硬解先试 GPU 再退回 CPU */
+/** 根据设备/浏览器/GPU 返回首选 delegate：手机、Safari（防双 WebGL 争抢 Metal 阻塞）与软件渲染直走 CPU */
 function selectDelegates(opts = false) {
   const mobile = typeof opts === 'object' ? !!opts.mobile : !!opts;
   const isSoftware = typeof opts === 'object' ? !!opts.isSoftware : false;
-  return (mobile || isSoftware) ? ['CPU'] : ['GPU', 'CPU'];
+  const isSafari = typeof opts === 'object' ? !!opts.isSafari : false;
+  return (mobile || isSoftware || isSafari) ? ['CPU'] : ['GPU', 'CPU'];
 }
 
 function withTimeout(promise, ms, label = 'TIMEOUT') {
@@ -5115,6 +5204,7 @@ class HandTracker {
     mobile = false,
     profile = null,
     isSoftware = false,
+    isSafari = false,
   }) {
     this.video = video;
     this.onHand = onHand;
@@ -5124,6 +5214,7 @@ class HandTracker {
     this.onProgress = onProgress;
     this.mobile = !!mobile;
     this.isSoftware = !!isSoftware;
+    this.isSafari = !!isSafari;
     this._camW = profile?.camWidth ?? (this.mobile ? 320 : 480);
     this._camH = profile?.camHeight ?? (this.mobile ? 240 : 360);
 
@@ -5131,13 +5222,15 @@ class HandTracker {
     this.stream = null;
     this.running = false;
     this._loopActive = false;
+    this._timerId = 0;
     this._lastVideoTime = -1;
     this._lastDetectTs = 0;
     this._lastFpsAt = 0;
-    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 20 : 30);
-    this._fpsIdle = profile?.handFpsIdle ?? (this.mobile ? 12 : 15);
+    this._fpsActive = profile?.handFpsActive ?? (this.mobile ? 16 : 18);
+    this._fpsIdle = profile?.handFpsIdle ?? 8;
     this._fpsTarget = this._fpsIdle;
     this._lastDetectAt = 0;
+    this._detectCostMs = 0;
     this._frames = 0;
 
     // 全链路单飞表：key -> Promise<ArrayBuffer | Module>
@@ -5322,7 +5415,11 @@ class HandTracker {
       });
 
     try {
-      const delegates = selectDelegates({ mobile: this.mobile, isSoftware: this.isSoftware });
+      const delegates = selectDelegates({
+        mobile: this.mobile,
+        isSoftware: this.isSoftware,
+        isSafari: this.isSafari,
+      });
       let lastErr = null;
       for (const d of delegates) {
         try {
@@ -5462,16 +5559,23 @@ class HandTracker {
 
     const v = this.video;
     const nowMs = performance.now();
-    const tooSoon = nowMs - (this._lastDetectAt || 0) < 1000 / this._fpsTarget - 1;
+    // 自适应推理节流：根据单次 detectForVideo 真实耗时动态放宽间隔，绝不抢占 60fps 主渲染循环
+    const baseGap = 1000 / this._fpsTarget;
+    const minGap = Math.min(140, Math.max(baseGap, this._detectCostMs * 3.5));
+    const elapsed = nowMs - (this._lastDetectAt || 0);
+    const tooSoon = elapsed < minGap - 1;
 
     if (!tooSoon && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && v.currentTime !== this._lastVideoTime) {
       this._lastDetectAt = nowMs;
       this._lastVideoTime = v.currentTime;
       try {
         // 严格递增整数时间戳：防止 Firefox / Windows 定时器精度归整触发 MediaPipe 时间戳冲突
-        const ts = Math.max(this._lastDetectTs + 1, Math.round(performance.now()));
+        const t0 = performance.now();
+        const ts = Math.max(this._lastDetectTs + 1, Math.round(t0));
         this._lastDetectTs = ts;
         const result = this.landmarker.detectForVideo(v, ts);
+        const cost = performance.now() - t0;
+        this._detectCostMs = this._detectCostMs ? (this._detectCostMs * 0.75 + cost * 0.25) : cost;
         const lm = result?.landmarks?.[0] ?? null;
         this.onHand(lm);
 
@@ -5487,18 +5591,27 @@ class HandTracker {
       }
     }
 
-    this._scheduleNext();
+    this._scheduleNext(minGap);
   };
 
-  _scheduleNext() {
-    const v = this.video;
-    if (v?.requestVideoFrameCallback) v.requestVideoFrameCallback(() => this._tick());
-    else requestAnimationFrame(() => this._tick());
+  _scheduleNext(minGap = 60) {
+    if (!this.running) return;
+    if (this._timerId) clearTimeout(this._timerId);
+    // 按目标检测间隔调度，避免 60Hz 空转唤醒与渲染帧抢主线程
+    const wait = document.hidden || !this.landmarker ? 160 : Math.max(20, Math.round(minGap * 0.85));
+    this._timerId = setTimeout(() => {
+      this._timerId = 0;
+      this._tick();
+    }, wait);
   }
 
   stop() {
     this.running = false;
     this._loopActive = false;
+    if (this._timerId) {
+      clearTimeout(this._timerId);
+      this._timerId = 0;
+    }
     this.cancelWarmup();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
@@ -6740,6 +6853,7 @@ class QualityGovernor {
     this._elapsed = 0;
     this._slowRounds = 0;
     this._fastRounds = 0;
+    this._cooldown = 0;
   }
 
   /**
@@ -6752,9 +6866,14 @@ class QualityGovernor {
     if (this._elapsed < this.checkIntervalSec) return null;
     this._elapsed = 0;
 
-    const isVerySlow = fps < 45 || renderCost > 16;
-    const isSlow = fps < 53 || renderCost > 12.5;
-    const isFast = fps >= 57.5 && renderCost < 8.5;
+    if (this._cooldown > 0) {
+      this._cooldown--;
+      return null;
+    }
+
+    const isVerySlow = fps < 42 || renderCost > 16;
+    const isSlow = fps < 50 || renderCost > 13;
+    const isFast = fps >= 58 && renderCost < 8.5;
 
     let changed = false;
 
@@ -6765,7 +6884,7 @@ class QualityGovernor {
       if (this._slowRounds >= 2) {
         this._slowRounds = 0;
         if (this.pr > this.minPr + 0.01) {
-          const step = isVerySlow ? 0.2 : 0.12;
+          const step = isVerySlow ? 0.2 : 0.15;
           this.pr = Math.max(this.minPr, Math.round((this.pr - step) * 100) / 100);
           changed = true;
         } else if (this.mobile && this.bloomEnabled && fps < 48) {
@@ -6777,13 +6896,14 @@ class QualityGovernor {
       this._fastRounds++;
       this._slowRounds = 0;
 
-      if (this._fastRounds >= 5) {
+      // 提高回升门槛并加冷却，避免反复重建 WebGL FBO 造成周期性卡顿
+      if (this._fastRounds >= 10) {
         this._fastRounds = 0;
         if (!this.bloomEnabled) {
           this.bloomEnabled = true;
           changed = true;
         } else if (this.pr < this.basePr - 0.01) {
-          this.pr = Math.min(this.basePr, Math.round((this.pr + 0.08) * 100) / 100);
+          this.pr = Math.min(this.basePr, Math.round((this.pr + 0.1) * 100) / 100);
           changed = true;
         }
       }
@@ -6792,6 +6912,7 @@ class QualityGovernor {
       this._fastRounds = 0;
     }
 
+    if (changed) this._cooldown = 3;
     return changed ? { pr: this.pr, bloomEnabled: this.bloomEnabled, changed } : null;
   }
 }
@@ -7016,75 +7137,75 @@ function buildPerformanceProfile(plat, gpuInfo = {}) {
     },
     medium: {
       tier: 'medium',
-      maxPixelRatio: plat.isMobile ? 1.25 : 1.5,
+      maxPixelRatio: plat.isMobile ? 1.25 : 1.35,
       minPixelRatio: plat.isMobile ? 0.65 : 0.75,
       bloomEnabled: true,
-      bloomScale: plat.isMobile ? 0.35 : 0.45,
-      treeParticles: plat.isMobile ? 800 : 1200,
-      snowCount: plat.isMobile ? 260 : 450,
-      ribbonCount: plat.isMobile ? 3500 : 6000,
+      bloomScale: plat.isMobile ? 0.35 : 0.4,
+      treeParticles: plat.isMobile ? 800 : 1100,
+      snowCount: plat.isMobile ? 260 : 400,
+      ribbonCount: plat.isMobile ? 3500 : 5500,
       ornamentGifts: plat.isMobile ? 3 : 4,
       ornamentBows: 2,
-      ornamentDensity: plat.isMobile ? 0.45 : 0.75,
-      introCount: plat.isMobile ? 6000 : 11000,
-      textCount: plat.isMobile ? 6000 : 9500,
-      vortexCount: plat.isMobile ? 1000 : 1800,
+      ornamentDensity: plat.isMobile ? 0.45 : 0.6,
+      introCount: plat.isMobile ? 6000 : 10000,
+      textCount: plat.isMobile ? 6000 : 9000,
+      vortexCount: plat.isMobile ? 1000 : 1600,
       defaultPhotos: 5,
-      useOctahedron: plat.isMobile,
+      useOctahedron: true,
       useEnvMap: true,
       camWidth: plat.isMobile ? 320 : 480,
       camHeight: plat.isMobile ? 240 : 360,
-      handFpsActive: plat.isMobile ? 20 : 25,
-      handFpsIdle: plat.isMobile ? 10 : 12,
-      maxPointSize: plat.isMobile ? 56 : 80,
+      handFpsActive: plat.isMobile ? 16 : 18,
+      handFpsIdle: plat.isMobile ? 8 : 8,
+      maxPointSize: plat.isMobile ? 56 : 76,
     },
     high: {
       tier: 'high',
-      maxPixelRatio: 1.75,
+      maxPixelRatio: 1.5,
       minPixelRatio: 0.75,
       bloomEnabled: true,
-      bloomScale: 0.5,
-      treeParticles: 1600,
-      snowCount: 700,
-      ribbonCount: 9000,
+      bloomScale: 0.45,
+      treeParticles: 1400,
+      snowCount: 500,
+      ribbonCount: 7500,
       ornamentGifts: 5,
       ornamentBows: 3,
-      ornamentDensity: 1.0,
-      introCount: 15000,
-      textCount: 12000,
-      vortexCount: 2400,
+      ornamentDensity: 0.65,
+      introCount: 13000,
+      textCount: 11000,
+      vortexCount: 2000,
       defaultPhotos: 6,
-      useOctahedron: false,
+      useOctahedron: true,
       useEnvMap: true,
       camWidth: 480,
       camHeight: 360,
-      handFpsActive: 30,
-      handFpsIdle: 15,
-      maxPointSize: 96,
+      handFpsActive: 18,
+      handFpsIdle: 8,
+      maxPointSize: 88,
     },
     ultra: {
       tier: 'ultra',
-      maxPixelRatio: 2.0,
+      maxPixelRatio: 1.5,
       minPixelRatio: 0.75,
       bloomEnabled: true,
       bloomScale: 0.5,
       treeParticles: 1600,
-      snowCount: 700,
-      ribbonCount: 9000,
+      snowCount: 550,
+      ribbonCount: 8500,
       ornamentGifts: 5,
       ornamentBows: 3,
-      ornamentDensity: 1.0,
-      introCount: 17000,
-      textCount: 14000,
-      vortexCount: 2600,
+      ornamentDensity: 0.7,
+      introCount: 15000,
+      textCount: 12000,
+      vortexCount: 2200,
       defaultPhotos: 6,
-      useOctahedron: false,
+      useOctahedron: true,
       useEnvMap: true,
       camWidth: 480,
       camHeight: 360,
-      handFpsActive: 30,
-      handFpsIdle: 15,
-      maxPointSize: 110,
+      handFpsActive: 18,
+      handFpsIdle: 8,
+      maxPointSize: 96,
     },
   };
 

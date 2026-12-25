@@ -116,13 +116,13 @@ export const CONFIG = {
   },
 
   photos: {
-    max: 12,           // 最多放几张照片
+    max: 15,           // 最多放几张照片
     defaultCount: 6,   // 没上传时用程序生成的装饰品
   },
 
   quality: {
-    maxPixelRatio: 2,  // 高分屏别无限放大，费性能
-    bloom: { strength: 0.75, radius: 0.6, threshold: 0.35 },
-    snowCount: 700,
+    maxPixelRatio: 1.5, // 高分屏封顶 1.5，兼顾清晰度与帧率稳定
+    bloom: { strength: 0.62, radius: 0.55, threshold: 0.58 },
+    snowCount: 550,
   },
 };
