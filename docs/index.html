@@ -43,18 +43,25 @@ html, body {
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
-  transition: filter 0.28s ease, transform 0.28s ease;
+  transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), filter 0.34s ease;
 }
+/* 参考 Apple / macOS 官网弹窗景深：背景微微后退压暗，虚化由全屏毛玻璃层统一承载 */
 body.photo-open #app {
-  filter: blur(16px) brightness(0.42);
-  transform: scale(1.04);
+  transform: scale(0.985);
+  filter: brightness(0.78);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  body.photo-open #app {
+    transform: scale(1.03);
+    filter: blur(18px) brightness(0.42);
+  }
 }
 body.photo-open #hud,
 body.photo-open #legend,
 body.photo-open #tools,
 body.photo-open #cam-panel,
 body.photo-open #hand-dot {
-  opacity: 0.12;
+  opacity: 0.08;
   pointer-events: none;
 }
 #app canvas {
@@ -507,7 +514,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
   min-height: 1em;
 }
 
-/* ------------------------------------------------- 纯净照片查看器（虚化背景、原图还原、零光效） */
+/* ------------------------------------------------- 旗舰级照片查看器（官网级毛玻璃虚化 + 实体哑光金框 + 1:1 原图 + 零光效） */
 #photo-viewer {
   position: fixed;
   inset: 0;
@@ -515,77 +522,104 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: calc(28px + env(safe-area-inset-top, 0px))
-    calc(20px + env(safe-area-inset-right, 0px))
-    calc(28px + env(safe-area-inset-bottom, 0px))
-    calc(20px + env(safe-area-inset-left, 0px));
-  background: rgba(4, 7, 12, 0.36);
+  padding: calc(32px + env(safe-area-inset-top, 0px))
+    calc(22px + env(safe-area-inset-right, 0px))
+    calc(32px + env(safe-area-inset-bottom, 0px))
+    calc(22px + env(safe-area-inset-left, 0px));
+  background: radial-gradient(circle at 50% 45%, rgba(8, 12, 18, 0.46) 0%, rgba(3, 6, 10, 0.80) 100%);
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.24s ease, visibility 0.24s ease;
+  transition: opacity 0.28s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.28s ease;
   cursor: zoom-out;
 }
 #photo-viewer.on {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  /* 仅在照片打开时启用单层全屏毛玻璃（Apple / macOS 官网同款），关闭状态零开销 */
+  backdrop-filter: blur(24px) saturate(145%);
+  -webkit-backdrop-filter: blur(24px) saturate(145%);
 }
 .photo-viewer-stage {
   margin: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  max-width: min(90vw, 1120px);
-  max-height: 86vh;
-  transform: scale(0.95);
-  transition: transform 0.24s ease;
+  max-width: min(90vw, 1080px);
+  max-height: 88vh;
+  transform: scale(0.94) translateY(8px);
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 #photo-viewer.on .photo-viewer-stage {
-  transform: scale(1);
+  transform: scale(1) translateY(0);
+}
+/* 实体哑光香槟金相框：仅保留真实材质层次与中性投影，绝无发光/光晕/泛白光效 */
+.photo-viewer-frame {
+  padding: 12px;
+  border-radius: 6px;
+  background: linear-gradient(145deg, #cfb178 0%, #9f7e44 48%, #c7a669 100%);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(40, 28, 10, 0.45),
+    0 26px 64px rgba(0, 0, 0, 0.68);
+}
+.photo-viewer-inner {
+  padding: 3px;
+  background: #1b1610;
+  border-radius: 3px;
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.72);
 }
 #photo-viewer-img {
   display: block;
-  max-width: min(90vw, 1120px);
-  max-height: 78vh;
+  max-width: min(84vw, 1020px);
+  max-height: 74vh;
   width: auto;
   height: auto;
   object-fit: contain;
-  border-radius: 10px;
+  border-radius: 2px;
   border: none;
   filter: none;
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
-  background: transparent;
+  box-shadow: none;
+  background: #0b0d10;
 }
 #photo-viewer-caption {
-  margin-top: 14px;
+  margin-top: 16px;
   max-width: min(84vw, 680px);
-  color: #f2f5f7;
+  color: rgba(242, 245, 247, 0.92);
   font-size: 15px;
   line-height: 1.5;
   text-align: center;
   text-shadow: none;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
 }
 .photo-viewer-close {
   position: fixed;
   top: calc(18px + env(safe-area-inset-top, 0px));
   right: calc(18px + env(safe-area-inset-right, 0px));
-  width: 40px;
-  height: 40px;
+  width: 38px;
+  height: 38px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(12, 16, 22, 0.65);
-  color: #eef4f6;
-  font-size: 24px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(18, 22, 28, 0.62);
+  color: rgba(240, 244, 248, 0.92);
+  font-size: 22px;
   line-height: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: background 0.18s ease, transform 0.18s ease;
 }
 .photo-viewer-close:hover {
-  background: rgba(24, 30, 38, 0.85);
+  background: rgba(34, 40, 50, 0.85);
+  transform: scale(1.04);
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .photo-viewer-frame { padding: 8px; }
+  .photo-viewer-inner { padding: 2px; }
+  #photo-viewer-img { max-width: 88vw; max-height: 70vh; }
 }
 
 /* ------------------------------------------------- 开场动画：文字层 / 闪光 / 跳过 */
@@ -871,7 +905,7 @@ body.ui-hidden #debug { opacity: 0; pointer-events: none; }
 
   <div id="toast"></div>
 
-  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-25T15:08:34.533Z";</script>
+  <script>window.__HOLO_NO_VENDOR__ = false; window.__HOLO_BUILD__ = "2026-12-25T15:19:24.945Z";</script>
 <script>
 /* 由 tools/bundle.mjs 生成 —— 不要手改，改源码后重新构建 */
 (function () {
@@ -1165,7 +1199,11 @@ function ensurePhotoViewer() {
   photoViewer.innerHTML = `
     <button type="button" class="photo-viewer-close" aria-label="关闭照片">×</button>
     <figure class="photo-viewer-stage">
-      <img id="photo-viewer-img" alt="照片预览" decoding="async" />
+      <div class="photo-viewer-frame">
+        <div class="photo-viewer-inner">
+          <img id="photo-viewer-img" alt="照片预览" decoding="async" />
+        </div>
+      </div>
       <figcaption id="photo-viewer-caption"></figcaption>
     </figure>
   `;
@@ -3739,10 +3777,10 @@ class HoloTree {
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.62, 0.06), frameMat);
     group.add(frame);
 
-    // 挂在树上时压低到 Bloom 阈值以下并开启 toneMapped，防止亮色照片在树上过曝泛白
+    // 挂在树上时压在 Bloom 阈值以下（0xc4c4c4 线性约 0.56 < 0.58），画面清晰饱满且不过曝泛白
     const photoMat = new THREE.MeshBasicMaterial({
       map: texture,
-      color: 0xb0b0b0,
+      color: 0xc4c4c4,
       toneMapped: true,
     });
     const photo = new THREE.Mesh(new THREE.PlaneGeometry(1.42, 1.42), photoMat);
@@ -3964,59 +4002,67 @@ class HoloTree {
   }
 
   /**
-   * 加载用户照片：
+   * 加载用户照片并安全更新树上相框纹理：
    * - fullSrc：保留未裁切、未调色、原比例的完整原图（供打开照片时 1:1 还原展示）
-   * - texture：居中缩放到 ≤1024px 供树上小相框轻量显示（省 ~90% GPU 显存）
+   * - 树上缩略图必须在图片解码拿到最终尺寸后再创建新的 CanvasTexture 并替换 photoMat.map，
+   *   避免 WebGL2 不可变 texStorage2D 因初始 16×16 尺寸锁死导致上传照片在树上显示全黑。
    */
-  _loadPhotoAsset(source) {
+  _bindPhotoAsset(node, source) {
     const isBlob = typeof source !== 'string';
     const fullSrc = isBlob ? URL.createObjectURL(source) : source;
-    const canvas = document.createElement('canvas');
-    canvas.width = 16;
-    canvas.height = 16;
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.generateMipmaps = true;
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    if (node.userData.fullSrcIsBlob && node.userData.fullSrc && node.userData.fullSrc !== fullSrc) {
+      URL.revokeObjectURL(node.userData.fullSrc);
+    }
+    node.userData.fullSrc = fullSrc;
+    node.userData.fullSrcIsBlob = isBlob;
+    node.userData.isDefault = false;
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    const loadToken = (node.userData._loadToken || 0) + 1;
+    node.userData._loadToken = loadToken;
+
+    const applyImage = (img) => {
+      if (node.userData._loadToken !== loadToken) return;
       const maxSide = this.mobile ? 768 : 1024;
       const iw = img.naturalWidth || img.width || maxSide;
       const ih = img.naturalHeight || img.height || maxSide;
       const crop = Math.min(iw, ih);
       const sx = (iw - crop) * 0.5;
       const sy = (ih - crop) * 0.5;
-      const outSize = Math.min(maxSide, crop);
+      const outSize = Math.max(64, Math.min(maxSide, crop));
+
+      const canvas = document.createElement('canvas');
       canvas.width = outSize;
       canvas.height = outSize;
       const cctx = canvas.getContext('2d');
       cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
-      tex.needsUpdate = true;
+
+      const finalTex = new THREE.CanvasTexture(canvas);
+      finalTex.colorSpace = THREE.SRGBColorSpace;
+      finalTex.generateMipmaps = true;
+      finalTex.minFilter = THREE.LinearMipmapLinearFilter;
+      finalTex.needsUpdate = true;
+
+      const oldTex = node.userData.texture;
+      node.userData.texture = finalTex;
+      if (node.userData.photoMat) {
+        node.userData.photoMat.map = finalTex;
+        node.userData.photoMat.needsUpdate = true;
+      }
+      if (oldTex && oldTex !== finalTex) oldTex.dispose?.();
     };
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => applyImage(img);
     img.src = fullSrc;
-    return { texture: tex, fullSrc, isBlob };
+    if (img.complete && img.naturalWidth > 0) applyImage(img);
   }
 
   /** 外部传入图片（File/Blob/URL）时加一张照片；优先替换默认占位图，总上限 CONFIG.photos.max（15 张） */
   addPhotoFromSource(source) {
     const placeholder = this.photos.find((p) => p?.userData?.isDefault);
     if (placeholder) {
-      const oldTex = placeholder.userData.texture;
-      if (placeholder.userData.fullSrcIsBlob && placeholder.userData.fullSrc) {
-        URL.revokeObjectURL(placeholder.userData.fullSrc);
-      }
-      const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
-      placeholder.userData.isDefault = false;
-      placeholder.userData.texture = texture;
-      placeholder.userData.fullSrc = fullSrc;
-      placeholder.userData.fullSrcIsBlob = isBlob;
-      if (placeholder.userData.photoMat) {
-        placeholder.userData.photoMat.map = texture;
-        placeholder.userData.photoMat.needsUpdate = true;
-      }
-      if (oldTex && oldTex !== texture) oldTex.dispose?.();
+      this._bindPhotoAsset(placeholder, source);
       return placeholder;
     }
 
@@ -4024,10 +4070,9 @@ class HoloTree {
       console.warn(`[tree] 最多 ${this.cfg.photos.max} 张，先忽略新的`);
       return null;
     }
-    const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
-    const node = this.addPhotoPlane(texture, null, { isDefault: false });
-    node.userData.fullSrc = fullSrc;
-    node.userData.fullSrcIsBlob = isBlob;
+    const initTex = ornamentTexture(this.photos.length % 3);
+    const node = this.addPhotoPlane(initTex, null, { isDefault: false });
+    this._bindPhotoAsset(node, source);
     return node;
   }
 

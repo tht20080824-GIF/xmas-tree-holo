@@ -709,10 +709,10 @@ export class HoloTree {
     const frame = new THREE.Mesh(new THREE.BoxGeometry(1.62, 1.62, 0.06), frameMat);
     group.add(frame);
 
-    // 挂在树上时压低到 Bloom 阈值以下并开启 toneMapped，防止亮色照片在树上过曝泛白
+    // 挂在树上时压在 Bloom 阈值以下（0xc4c4c4 线性约 0.56 < 0.58），画面清晰饱满且不过曝泛白
     const photoMat = new THREE.MeshBasicMaterial({
       map: texture,
-      color: 0xb0b0b0,
+      color: 0xc4c4c4,
       toneMapped: true,
     });
     const photo = new THREE.Mesh(new THREE.PlaneGeometry(1.42, 1.42), photoMat);
@@ -934,59 +934,67 @@ export class HoloTree {
   }
 
   /**
-   * 加载用户照片：
+   * 加载用户照片并安全更新树上相框纹理：
    * - fullSrc：保留未裁切、未调色、原比例的完整原图（供打开照片时 1:1 还原展示）
-   * - texture：居中缩放到 ≤1024px 供树上小相框轻量显示（省 ~90% GPU 显存）
+   * - 树上缩略图必须在图片解码拿到最终尺寸后再创建新的 CanvasTexture 并替换 photoMat.map，
+   *   避免 WebGL2 不可变 texStorage2D 因初始 16×16 尺寸锁死导致上传照片在树上显示全黑。
    */
-  _loadPhotoAsset(source) {
+  _bindPhotoAsset(node, source) {
     const isBlob = typeof source !== 'string';
     const fullSrc = isBlob ? URL.createObjectURL(source) : source;
-    const canvas = document.createElement('canvas');
-    canvas.width = 16;
-    canvas.height = 16;
-    const tex = new THREE.CanvasTexture(canvas);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.generateMipmaps = true;
-    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    if (node.userData.fullSrcIsBlob && node.userData.fullSrc && node.userData.fullSrc !== fullSrc) {
+      URL.revokeObjectURL(node.userData.fullSrc);
+    }
+    node.userData.fullSrc = fullSrc;
+    node.userData.fullSrcIsBlob = isBlob;
+    node.userData.isDefault = false;
 
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
+    const loadToken = (node.userData._loadToken || 0) + 1;
+    node.userData._loadToken = loadToken;
+
+    const applyImage = (img) => {
+      if (node.userData._loadToken !== loadToken) return;
       const maxSide = this.mobile ? 768 : 1024;
       const iw = img.naturalWidth || img.width || maxSide;
       const ih = img.naturalHeight || img.height || maxSide;
       const crop = Math.min(iw, ih);
       const sx = (iw - crop) * 0.5;
       const sy = (ih - crop) * 0.5;
-      const outSize = Math.min(maxSide, crop);
+      const outSize = Math.max(64, Math.min(maxSide, crop));
+
+      const canvas = document.createElement('canvas');
       canvas.width = outSize;
       canvas.height = outSize;
       const cctx = canvas.getContext('2d');
       cctx.drawImage(img, sx, sy, crop, crop, 0, 0, outSize, outSize);
-      tex.needsUpdate = true;
+
+      const finalTex = new THREE.CanvasTexture(canvas);
+      finalTex.colorSpace = THREE.SRGBColorSpace;
+      finalTex.generateMipmaps = true;
+      finalTex.minFilter = THREE.LinearMipmapLinearFilter;
+      finalTex.needsUpdate = true;
+
+      const oldTex = node.userData.texture;
+      node.userData.texture = finalTex;
+      if (node.userData.photoMat) {
+        node.userData.photoMat.map = finalTex;
+        node.userData.photoMat.needsUpdate = true;
+      }
+      if (oldTex && oldTex !== finalTex) oldTex.dispose?.();
     };
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => applyImage(img);
     img.src = fullSrc;
-    return { texture: tex, fullSrc, isBlob };
+    if (img.complete && img.naturalWidth > 0) applyImage(img);
   }
 
   /** 外部传入图片（File/Blob/URL）时加一张照片；优先替换默认占位图，总上限 CONFIG.photos.max（15 张） */
   addPhotoFromSource(source) {
     const placeholder = this.photos.find((p) => p?.userData?.isDefault);
     if (placeholder) {
-      const oldTex = placeholder.userData.texture;
-      if (placeholder.userData.fullSrcIsBlob && placeholder.userData.fullSrc) {
-        URL.revokeObjectURL(placeholder.userData.fullSrc);
-      }
-      const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
-      placeholder.userData.isDefault = false;
-      placeholder.userData.texture = texture;
-      placeholder.userData.fullSrc = fullSrc;
-      placeholder.userData.fullSrcIsBlob = isBlob;
-      if (placeholder.userData.photoMat) {
-        placeholder.userData.photoMat.map = texture;
-        placeholder.userData.photoMat.needsUpdate = true;
-      }
-      if (oldTex && oldTex !== texture) oldTex.dispose?.();
+      this._bindPhotoAsset(placeholder, source);
       return placeholder;
     }
 
@@ -994,10 +1002,9 @@ export class HoloTree {
       console.warn(`[tree] 最多 ${this.cfg.photos.max} 张，先忽略新的`);
       return null;
     }
-    const { texture, fullSrc, isBlob } = this._loadPhotoAsset(source);
-    const node = this.addPhotoPlane(texture, null, { isDefault: false });
-    node.userData.fullSrc = fullSrc;
-    node.userData.fullSrcIsBlob = isBlob;
+    const initTex = ornamentTexture(this.photos.length % 3);
+    const node = this.addPhotoPlane(initTex, null, { isDefault: false });
+    this._bindPhotoAsset(node, source);
     return node;
   }
 

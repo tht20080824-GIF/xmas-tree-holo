@@ -193,11 +193,12 @@ test('跨端兼容性回归守护：着色器/FBO/上下文丢失/摄像头降�
   assert.ok(htmlSrc.includes('media="print"'), 'index.html Google 字体必须非阻塞加载');
   assert.ok(cssSrc.includes('100dvh') && cssSrc.includes('overscroll-behavior: none'), 'app.css 必须适配 100dvh 与防橡皮筋回弹');
   assert.ok(!cssSrc.includes('blur(14px)'), '桌面悬浮面板不能对活 WebGL 画布做 14px backdrop-filter 模糊');
-  assert.ok(cssSrc.includes('body.photo-open #app') && cssSrc.includes('filter: blur(16px)'), '打开照片时应虚化背景突出照片本体');
+  assert.ok(cssSrc.includes('#photo-viewer.on') && cssSrc.includes('backdrop-filter: blur(24px)'), '打开照片时应使用官网级全屏毛玻璃背景虚化');
+  assert.ok(cssSrc.includes('.photo-viewer-frame'), '打开照片时应带实体相框（无光效）');
   assert.ok(!treeSrc.includes('focusGlow') && !treeSrc.includes('frameGlowTexture'), '打开照片不能叠加任何额外光效/辉光');
-  assert.ok(treeSrc.includes('_loadPhotoAsset') && treeSrc.includes('fullSrc') && treeSrc.includes('URL.revokeObjectURL'), '上传照片应保留原比例原图 fullSrc 并按需释放 ObjectURL');
+  assert.ok(treeSrc.includes('_bindPhotoAsset') && treeSrc.includes('new THREE.CanvasTexture(canvas)') && treeSrc.includes('fullSrc'), '上传照片必须按最终尺寸新建 CanvasTexture 防 WebGL2 黑框，并保留原图 fullSrc');
   const mainSrc = fs.readFileSync(path.join(root, 'js/main.js'), 'utf8');
-  assert.ok(mainSrc.includes('photo-viewer-img') && mainSrc.includes('photo-open'), '打开照片应使用纯净查看器还原照片本体');
+  assert.ok(mainSrc.includes('photo-viewer-frame') && mainSrc.includes('photo-viewer-img') && mainSrc.includes('photo-open'), '打开照片应使用带相框的纯净查看器还原照片本体');
   assert.ok(handsSrc.includes('_detectCostMs'), 'hands.js 必须根据推理耗时自适应节流');
   const cfgSrc = fs.readFileSync(path.join(root, 'js/config.js'), 'utf8');
   assert.ok(/photos:\s*\{[\s\S]*?max:\s*15\b/.test(cfgSrc), '照片上限应为 15 张');

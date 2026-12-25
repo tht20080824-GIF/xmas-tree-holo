@@ -279,7 +279,11 @@ function ensurePhotoViewer() {
   photoViewer.innerHTML = `
     <button type="button" class="photo-viewer-close" aria-label="关闭照片">×</button>
     <figure class="photo-viewer-stage">
-      <img id="photo-viewer-img" alt="照片预览" decoding="async" />
+      <div class="photo-viewer-frame">
+        <div class="photo-viewer-inner">
+          <img id="photo-viewer-img" alt="照片预览" decoding="async" />
+        </div>
+      </div>
       <figcaption id="photo-viewer-caption"></figcaption>
     </figure>
   `;
